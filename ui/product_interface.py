@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QTableWidgetItem, QHeaderView, 
     QAbstractItemView, QDialog, QFormLayout, QApplication
 )
-from PySide6.QtCore import Qt, Signal, QSize
+from PySide6.QtCore import Qt, Signal, QSize, QObject, QThread
 
 from qfluentwidgets import (
     CardWidget, BodyLabel, TitleLabel, SubtitleLabel,
@@ -21,6 +21,23 @@ from qfluentwidgets import (
 from core.shared_data import ProductStore, ProductItem
 from core.validators import ProductValidator, Validators
 from core.search import AdvancedSearch, SearchMode
+from core.ui_utils import ProgressThrottler, track_thread
+
+
+class ProductSyncWorker(QObject):
+    """商品同步工作线程"""
+    finished = Signal(int, int, str)  # 成功数、失败数、向量索引警告
+    failed = Signal(str)
+    progress = Signal(str, int, int)
+    
+    def run(self):
+        try:
+            throttler = ProgressThrottler(callback=self.progress.emit, min_interval=0.1)
+            success, fail, warning = ProductStore().sync_all_to_knowledge(throttler.update)
+            throttler.finish()
+            self.finished.emit(success, fail, warning or "")
+        except Exception as e:
+            self.failed.emit(str(e))
 
 
 class AddProductDialog(QDialog):
@@ -779,8 +796,6 @@ class ProductDetailPanel(QFrame):
 class ProductToolbar(QFrame):
     """底部工具栏"""
     
-    sync_completed = Signal()
-    
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedHeight(50)
@@ -792,7 +807,8 @@ class ProductToolbar(QFrame):
             }
         """)
         
-        self.product_store = ProductStore()
+        self._sync_thread: QThread | None = None
+        self._sync_worker: ProductSyncWorker | None = None
         
         layout = QHBoxLayout(self)
         layout.setContentsMargins(20, 10, 20, 10)
@@ -811,43 +827,62 @@ class ProductToolbar(QFrame):
         layout.addWidget(self.sync_btn)
     
     def _sync_all(self):
-        """同步所有商品到知识库"""
+        """在后台线程同步所有商品，不阻塞界面"""
+        if self._sync_thread is not None:
+            return
         self.sync_btn.setEnabled(False)
         self.sync_btn.setText("同步中...")
         
-        from PySide6.QtCore import QTimer
-        QTimer.singleShot(100, self._do_sync)
+        self._sync_thread = QThread()
+        self._sync_worker = ProductSyncWorker()
+        self._sync_worker.moveToThread(self._sync_thread)
+        self._sync_thread.started.connect(self._sync_worker.run)
+        self._sync_worker.progress.connect(self._on_sync_progress)
+        self._sync_worker.finished.connect(self._on_sync_finished)
+        self._sync_worker.failed.connect(self._on_sync_failed)
+        self._sync_worker.finished.connect(self._sync_thread.quit)
+        self._sync_worker.failed.connect(self._sync_thread.quit)
+        self._sync_thread.finished.connect(self._on_sync_thread_finished)
+        self._sync_thread.start()
+        track_thread(self._sync_thread, self._sync_worker)
     
-    def _do_sync(self):
-        """执行同步"""
-        try:
-            success, fail = self.product_store.sync_all_to_knowledge()
-            if fail == 0:
-                InfoBar.success(
-                    title="同步成功",
-                    content=f"已将 {success} 个商品同步到知识库",
-                    parent=self,
-                    position=InfoBarPosition.TOP
-                )
-            else:
-                InfoBar.warning(
-                    title="部分同步成功",
-                    content=f"成功 {success} 个，失败 {fail} 个",
-                    parent=self,
-                    position=InfoBarPosition.TOP
-                )
-            self.sync_completed.emit()
-        except Exception as e:
-            print(f"同步商品出错: {e}")
-            InfoBar.error(
-                title="同步失败",
-                content=str(e),
-                parent=self,
+    def _on_sync_progress(self, _stage: str, current: int, total: int):
+        self.sync_btn.setText(f"同步中 {current}/{total}")
+    
+    def _on_sync_finished(self, success: int, fail: int, warning: str):
+        problems = [f"{fail} 个商品同步失败"] if fail else []
+        if warning:
+            problems.append(warning)
+        
+        if problems:
+            InfoBar.warning(
+                title=f"已写入 {success} 个商品的知识",
+                content="；".join(problems),
+                parent=self.window(),
+                position=InfoBarPosition.TOP,
+                duration=5000
+            )
+        else:
+            InfoBar.success(
+                title="同步成功",
+                content=f"已将 {success} 个商品同步到知识库",
+                parent=self.window(),
                 position=InfoBarPosition.TOP
             )
-        finally:
-            self.sync_btn.setEnabled(True)
-            self.sync_btn.setText("同步所有商品到知识库")
+    
+    def _on_sync_failed(self, message: str):
+        InfoBar.error(
+            title="同步失败",
+            content=message,
+            parent=self.window(),
+            position=InfoBarPosition.TOP
+        )
+    
+    def _on_sync_thread_finished(self):
+        self._sync_worker = None
+        self._sync_thread = None
+        self.sync_btn.setEnabled(True)
+        self.sync_btn.setText("同步所有商品到知识库")
     
     def refresh_stats(self):
         """刷新统计"""

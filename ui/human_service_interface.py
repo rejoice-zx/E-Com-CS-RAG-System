@@ -16,6 +16,7 @@ from qfluentwidgets import (
 )
 
 from core.conversation import ConversationManager, Conversation
+from ui.elided_label import ElidedLabel
 from ui.markdown_renderer import set_markdown
 
 
@@ -45,8 +46,7 @@ class PendingQueueItem(CardWidget):
         title_row.addWidget(icon_label)
         
         # 对话标题
-        title = conversation.title[:25] + "..." if len(conversation.title) > 25 else conversation.title
-        self.title_label = BodyLabel(title)
+        self.title_label = ElidedLabel(conversation.title)
         self.title_label.setStyleSheet("font-weight: bold;")
         title_row.addWidget(self.title_label, 1)
         
@@ -54,9 +54,7 @@ class PendingQueueItem(CardWidget):
         
         # 最后一条消息预览
         if conversation.messages:
-            last_msg = conversation.messages[-1]
-            preview = last_msg.content[:40] + "..." if len(last_msg.content) > 40 else last_msg.content
-            self.preview_label = BodyLabel(preview)
+            self.preview_label = ElidedLabel(conversation.messages[-1].content)
             self.preview_label.setStyleSheet("color: gray; font-size: 12px;")
             layout.addWidget(self.preview_label)
         
@@ -141,14 +139,14 @@ class PendingQueuePanel(QFrame):
                 item.widget().deleteLater()
         
         # 重新加载对话
-        self.conv_manager._load_conversations()
+        self.conv_manager.load_conversations()
         
         # 获取需要人工处理的对话
         pending_count = 0
         handling_count = 0
         
         for conv in self.conv_manager.get_all_conversations():
-            if conv.status in [Conversation.STATUS_PENDING_HUMAN, Conversation.STATUS_HUMAN_HANDLING]:
+            if conv.in_human_service:
                 item = PendingQueueItem(conv)
                 item.clicked.connect(self._on_item_clicked)
                 self.list_layout.addWidget(item)
@@ -169,14 +167,12 @@ class PendingQueuePanel(QFrame):
 class HumanChatPanel(QFrame):
     """人工客服对话面板"""
     
-    message_sent = Signal(str, str)  # conv_id, message
+    conversation_changed = Signal()
     
     def __init__(self, parent=None):
         super().__init__(parent)
         self.conv_manager = ConversationManager()
         self.current_conv = None
-        self._rendered_status = None
-        self._rendered_message_count = 0
         
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -254,13 +250,12 @@ class HumanChatPanel(QFrame):
     
     def load_conversation(self, conv_id: str):
         """加载对话"""
-        self.conv_manager._load_conversations()
-        conv = self.conv_manager.get_conversation(conv_id)
+        conv = self.conv_manager.refresh_conversation(conv_id)
         if not conv:
+            self._reset()
             return
         
         self.current_conv = conv
-        self._rendered_status = conv.status
         self.conv_title.setText(f"📞 {conv.title}")
         
         # 根据状态显示不同按钮
@@ -284,7 +279,17 @@ class HumanChatPanel(QFrame):
             self.send_btn.setEnabled(False)
         
         self._display_messages()
-        self._rendered_message_count = len(self.current_conv.messages) if self.current_conv else 0
+    
+    def _reset(self):
+        """回到未选择对话的状态（对话已被删除时）"""
+        self.current_conv = None
+        self.conv_title.setText("请选择一个对话")
+        self.status_label.setText("")
+        self.accept_btn.setVisible(False)
+        self.close_btn.setVisible(False)
+        self.input_edit.setEnabled(False)
+        self.send_btn.setEnabled(False)
+        self._display_messages()
     
     def _display_messages(self):
         """显示消息"""
@@ -320,7 +325,6 @@ class HumanChatPanel(QFrame):
         
         # 滚动到底部
         QTimer.singleShot(50, self._scroll_bottom)
-        self._rendered_message_count = len(self.current_conv.messages) if self.current_conv else 0
     
     def _create_bubble(self, role: str, content: str):
         """创建消息气泡"""
@@ -361,13 +365,39 @@ class HumanChatPanel(QFrame):
         sb = self.scroll.verticalScrollBar()
         sb.setValue(sb.maximum())
     
+    def _update_current(self, required_status: str, change) -> bool:
+        """对最新的对话执行修改；状态已在别处改变或对话已删除时不修改，返回 False"""
+        if not self.current_conv:
+            return False
+        
+        changed = []
+        
+        def apply(conv):
+            if conv.status == required_status:
+                change(conv)
+                changed.append(True)
+        
+        conv_id = self.current_conv.id
+        try:
+            self.conv_manager.update_conversation(conv_id, apply)
+        except RuntimeError as e:
+            InfoBar.error(title="操作失败", content=str(e), parent=self, position=InfoBarPosition.TOP)
+            return False
+        
+        self.load_conversation(conv_id)
+        self.conversation_changed.emit()
+        if not changed:
+            InfoBar.warning(
+                title="操作未执行",
+                content="该对话的状态已变化，页面已刷新",
+                parent=self,
+                position=InfoBarPosition.TOP
+            )
+        return bool(changed)
+    
     def _accept_conversation(self):
         """接入对话"""
-        if self.current_conv:
-            self.current_conv.accept_by_human()
-            self.conv_manager._save_conversation(self.current_conv)
-            self.load_conversation(self.current_conv.id)
-            
+        if self._update_current(Conversation.STATUS_PENDING_HUMAN, lambda conv: conv.accept_by_human()):
             InfoBar.success(
                 title="接入成功",
                 content="您已接入该对话，可以开始回复",
@@ -377,11 +407,7 @@ class HumanChatPanel(QFrame):
     
     def _close_conversation(self):
         """结束服务"""
-        if self.current_conv:
-            self.current_conv.close_human_service()
-            self.conv_manager._save_conversation(self.current_conv)
-            self.load_conversation(self.current_conv.id)
-            
+        if self._update_current(Conversation.STATUS_HUMAN_HANDLING, lambda conv: conv.close_human_service()):
             InfoBar.success(
                 title="服务已结束",
                 content="人工服务已关闭",
@@ -391,37 +417,23 @@ class HumanChatPanel(QFrame):
     
     def _send_message(self):
         """发送消息"""
-        if not self.current_conv or self.current_conv.status != Conversation.STATUS_HUMAN_HANDLING:
-            return
-        
         text = self.input_edit.text().strip()
         if not text:
             return
         
-        # 添加人工客服消息（使用 assistant 角色以便显示在用户对话页面）
-        self.current_conv.add_message("assistant", f"[人工客服] {text}")
-        self.conv_manager._save_conversation(self.current_conv)
-        
-        self.input_edit.clear()
-        self._display_messages()
-        self._rendered_message_count = len(self.current_conv.messages) if self.current_conv else 0
-        
-        self.message_sent.emit(self.current_conv.id, text)
+        # 使用 assistant 角色以便显示在用户对话页面
+        if self._update_current(
+            Conversation.STATUS_HUMAN_HANDLING,
+            lambda conv: conv.add_message("assistant", f"[人工客服] {text}")
+        ):
+            self.input_edit.clear()
     
     def _refresh_messages(self):
-        """刷新消息"""
+        """对话在别处有变化时刷新"""
         if self.current_conv:
-            self.conv_manager._load_conversations()
-            new_conv = self.conv_manager.get_conversation(self.current_conv.id)
-            if not new_conv:
-                return
-            if new_conv.status != self._rendered_status:
-                # 状态在别处变了（例如工作台标记解决），按钮和输入框要跟着更新
-                self.load_conversation(new_conv.id)
-                return
-            self.current_conv = new_conv
-            if len(self.current_conv.messages) != self._rendered_message_count:
-                self._display_messages()
+            latest = self.conv_manager.refresh_conversation(self.current_conv.id)
+            if latest is not self.current_conv:
+                self.load_conversation(self.current_conv.id)
 
 
 class HumanServiceInterface(QWidget):
@@ -448,8 +460,4 @@ class HumanServiceInterface(QWidget):
     
     def _connect_signals(self):
         self.queue_panel.conversation_selected.connect(self.chat_panel.load_conversation)
-        self.chat_panel.message_sent.connect(self._on_message_sent)
-    
-    def _on_message_sent(self, conv_id: str, message: str):
-        """消息发送后刷新队列"""
-        self.queue_panel.refresh_queue()
+        self.chat_panel.conversation_changed.connect(self.queue_panel.refresh_queue)

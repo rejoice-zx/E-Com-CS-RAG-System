@@ -1214,43 +1214,71 @@ class KnowledgeStore:
                 chunk_texts.append(chunk)
         return chunk_ids, chunk_texts
     
-    def _add_to_vector_index(self, items: List[KnowledgeItem]):
-        """将知识条目添加到向量索引（已存在的会被替换）"""
+    def _embed_chunks(self, texts: List[str],
+                      progress_callback: Callable[[str, int, int], None] = None) -> List[Optional[List[float]]]:
+        """分批向量化，失败的位置为 None；连续两批失败时不再尝试剩余部分"""
+        batch_size = 32
+        embedding_client = self._get_embedding_client()
+        vectors: List[Optional[List[float]]] = [None] * len(texts)
+        failures = 0
+        for start in range(0, len(texts), batch_size):
+            batch = texts[start:start + batch_size]
+            result = embedding_client.embed_texts(batch)
+            if result and len(result) == len(batch):
+                vectors[start:start + len(batch)] = result
+                failures = 0
+            else:
+                failures += 1
+                if failures >= 2:
+                    break
+            if progress_callback:
+                progress_callback("向量化", start + len(batch), len(texts))
+        return vectors
+    
+    def _add_to_vector_index(self, items: List[KnowledgeItem],
+                             progress_callback: Callable[[str, int, int], None] = None) -> Optional[str]:
+        """将知识条目添加到向量索引（已存在的会被替换）
+        
+        Returns:
+            没能全部更新时返回原因，成功返回 None
+        """
         self._last_vector_index_error = None
         embedding_client = self._get_embedding_client()
         vector_store = self._get_vector_store()
         
         if not embedding_client or not vector_store:
-            return
+            return "向量检索组件不可用，将使用关键词检索"
         
         if not embedding_client.is_available():
-            return
+            return "未配置 API 密钥，向量索引未更新，将使用关键词检索"
         
         chunk_ids, chunk_texts = self._chunk_items(items)
-        if not chunk_texts:
-            return
+        vectors = dict(zip(chunk_ids, self._embed_chunks(chunk_texts, progress_callback)))
+        ids_by_item: Dict[str, List[str]] = {item.id: [] for item in items}
+        for cid in chunk_ids:
+            ids_by_item[self._split_chunk_id(cid)[0]].append(cid)
 
-        vecs = embedding_client.embed_texts(chunk_texts)
-        if not vecs or len(vecs) != len(chunk_texts):
-            logger.warning("向量化失败，向量索引未更新: %s", [item.id for item in items])
-            return
-
-        for item in items:
-            vector_store.remove_vector(item.id)
-            vector_store.remove_vectors_by_prefix(f"{item.id}#")
-
-        for cid, vec in zip(chunk_ids, vecs):
-            if not vec:
+        failed = 0
+        for item_id, cids in ids_by_item.items():
+            if not all(vectors[cid] for cid in cids):
+                # 没算完整的条目保留原有向量
+                failed += 1
                 continue
-            if not vector_store.add_vector(cid, vec):
-                last_error = getattr(vector_store, "last_error", None)
-                if isinstance(last_error, dict):
-                    self._last_vector_index_error = last_error
-                logger.warning("向量索引未更新: %s", cid)
-                return
+            for cid in cids:
+                if not vector_store.add_vector(cid, vectors[cid]):
+                    self._last_vector_index_error = vector_store.last_error
+                    logger.warning("向量索引未更新: %s", cid)
+                    return "Embedding 模型已变化，请到知识库页面重建向量索引"
+            # 内容变短后清理多余的旧分块
+            vector_store.remove_vector(item_id)
+            vector_store.remove_vectors_by_prefix(f"{item_id}#", keep=tuple(cids))
 
-        vector_store.save()
-        logger.info("已更新 %s 条知识的向量索引", len(items))
+        if failed < len(ids_by_item):
+            vector_store.save()
+        logger.info("向量索引更新完成: 成功 %s 条，失败 %s 条", len(ids_by_item) - failed, failed)
+        if failed:
+            return f"{failed} 条知识向量化失败，请检查网络和 API 密钥后重试"
+        return None
     
     def _remove_from_vector_index(self, item_ids: List[str]):
         """从向量索引中删除知识条目"""
@@ -1264,7 +1292,8 @@ class KnowledgeStore:
     
     def delete_item(self, item_id: str) -> bool:
         """删除知识条目"""
-        return self.sync_items([], [item_id]) > 0
+        removed, _ = self.sync_items([], [item_id])
+        return removed > 0
     
     def update_item(self, item_id: str, **kwargs) -> bool:
         """更新知识条目，条目已不存在时返回 False"""
@@ -1282,11 +1311,12 @@ class KnowledgeStore:
         self._add_to_vector_index([item])
         return True
     
-    def sync_items(self, items: List[KnowledgeItem], remove_ids: List[str] = ()) -> int:
+    def sync_items(self, items: List[KnowledgeItem], remove_ids: List[str] = (),
+                   progress_callback: Callable[[str, int, int], None] = None) -> Tuple[int, Optional[str]]:
         """批量写入（ID 相同则替换）并删除指定条目，只写盘一次
         
         Returns:
-            实际删除的条目数量
+            (实际删除的条目数量, 向量索引没能更新的原因或 None)
         """
         new_items = {item.id: item for item in items}
         remove_set = set(remove_ids) - set(new_items)
@@ -1297,9 +1327,8 @@ class KnowledgeStore:
             self.items = kept + list(new_items.values())
         
         self._remove_from_vector_index(removed)
-        if items:
-            self._add_to_vector_index(list(items))
-        return len(removed)
+        warning = self._add_to_vector_index(list(items), progress_callback) if items else None
+        return len(removed), warning
     
     def rebuild_vector_index(self, progress_callback: Callable[[str, int, int], None] = None) -> Tuple[bool, str]:
         """重建向量索引
@@ -1325,8 +1354,8 @@ class KnowledgeStore:
 
         if progress_callback:
             progress_callback("向量化", 0, max(total, 1))
-        vectors = embedding_client.embed_texts(chunk_texts)
-        if vectors is None or len(vectors) != total:
+        vectors = self._embed_chunks(chunk_texts, progress_callback)
+        if total and not any(vectors):
             return False, "向量化失败，已保留原有索引。请检查网络和 API 密钥后重试"
 
         entries = [(cid, vec) for cid, vec in zip(chunk_ids, vectors) if vec]
@@ -1470,8 +1499,15 @@ class ProductStore:
     
     def _sync_product_to_knowledge(self, product: ProductItem):
         """将商品信息同步到知识库"""
-        # 使用特殊ID格式：商品ID_K序号
-        knowledge_items = [
+        items = self._build_knowledge_items(product)
+        # 条目变少时（例如删掉了规格），一并清理多余的旧条目
+        self._get_knowledge_store().sync_items(items, self._get_product_knowledge_ids(product.id))
+
+        logger.info("已同步商品 %s 的 %s 条知识", product.id, len(items))
+    
+    def _build_knowledge_items(self, product: ProductItem) -> List[KnowledgeItem]:
+        """生成商品对应的知识条目，ID 格式为：商品ID_K序号"""
+        return [
             KnowledgeItem(
                 id=f"{product.id}_K{i}",
                 question=data["question"],
@@ -1481,13 +1517,6 @@ class ProductStore:
             )
             for i, data in enumerate(product.generate_knowledge_items(), 1)
         ]
-        
-        # 条目变少时（例如删掉了规格），一并清理多余的旧条目
-        self._get_knowledge_store().sync_items(
-            knowledge_items, self._get_product_knowledge_ids(product.id)
-        )
-
-        logger.info("已同步商品 %s 的 %s 条知识", product.id, len(knowledge_items))
     
     def delete_product(self, product_id: str) -> bool:
         """删除商品"""
@@ -1553,17 +1582,29 @@ class ProductStore:
         """重新加载商品数据"""
         self._load_from_file()
     
-    def sync_all_to_knowledge(self) -> tuple:
-        """将所有商品同步到知识库"""
+    def sync_all_to_knowledge(self, progress_callback: Callable[[str, int, int], None] = None
+                              ) -> Tuple[int, int, Optional[str]]:
+        """将所有商品一次性同步到知识库
+        
+        Returns:
+            (成功的商品数, 失败的商品数, 向量索引没能更新的原因或 None)
+        """
+        items: List[KnowledgeItem] = []
+        remove_ids: List[str] = []
         success_count = 0
         fail_count = 0
         
-        for product in self.products:
+        for product in list(self.products):
             try:
-                self._sync_product_to_knowledge(product)
+                items.extend(self._build_knowledge_items(product))
+                remove_ids.extend(self._get_product_knowledge_ids(product.id))
                 success_count += 1
-            except Exception as e:
-                logger.exception("同步商品 %s 失败", product.id)
+            except Exception:
+                logger.exception("生成商品 %s 的知识失败", product.id)
                 fail_count += 1
         
-        return success_count, fail_count
+        warning = None
+        if items:
+            _, warning = self._get_knowledge_store().sync_items(items, remove_ids, progress_callback)
+        logger.info("商品同步完成: 成功 %s 个，失败 %s 个", success_count, fail_count)
+        return success_count, fail_count, warning

@@ -104,6 +104,25 @@ def with_file_lock(filepath: str, timeout: float = 10.0):
     return decorator
 
 
+def _retry_if_busy(action):
+    """Windows 上文件正被读取时，替换和删除会失败，短暂重试"""
+    for attempt in range(20):
+        try:
+            return action()
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
+
+
+def remove_file(filepath: str):
+    """删除文件，文件不存在时忽略"""
+    try:
+        _retry_if_busy(lambda: os.remove(filepath))
+    except FileNotFoundError:
+        pass
+
+
 def atomic_write_json(filepath: str, data: Any):
     """原子写入 JSON：先写临时文件再替换，写到一半崩溃也不会损坏原文件"""
     tmp_path = f"{filepath}.{os.getpid()}.tmp"
@@ -113,15 +132,7 @@ def atomic_write_json(filepath: str, data: Any):
             f.flush()
             os.fsync(f.fileno())
 
-        # Windows 上目标文件正被读取时替换会失败，短暂重试
-        for attempt in range(20):
-            try:
-                os.replace(tmp_path, filepath)
-                return
-            except PermissionError:
-                if attempt == 19:
-                    raise
-                time.sleep(0.05)
+        _retry_if_busy(lambda: os.replace(tmp_path, filepath))
     finally:
         if os.path.exists(tmp_path):
             try:

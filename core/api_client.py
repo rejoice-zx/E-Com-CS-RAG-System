@@ -75,6 +75,9 @@ class APIClient:
         
         # 初始化提供商
         self._init_provider()
+        
+        # 其他进程改了密钥、服务商等配置后，自动重新初始化
+        self.config.on_change(lambda _event: self._init_provider())
     
     def _init_provider(self):
         """初始化LLM提供商"""

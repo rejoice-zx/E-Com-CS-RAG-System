@@ -11,7 +11,7 @@ from PySide6.QtCore import Qt, Signal, QTimer, QThread, QObject, QSize
 from PySide6.QtGui import QFontMetrics, QDesktopServices
 
 from qfluentwidgets import (
-    PushButton, PrimaryPushButton, TextEdit, LineEdit,
+    PushButton, PrimaryPushButton, TransparentPushButton, TextEdit, LineEdit,
     CardWidget, BodyLabel, TitleLabel,
     SubtitleLabel, FluentIcon, TransparentToolButton,
     InfoBar, InfoBarPosition
@@ -210,6 +210,8 @@ class Sidebar(QFrame):
     transfer_to_human = Signal()  # 转人工信号
     admin_clicked = Signal()  # 管理员入口信号
     
+    PAGE_SIZE = 50  # 历史列表每次显示的数量
+    
     def _ensure_valid_font_point_size(self, widget: QWidget) -> None:
         font = widget.font()
         if font.pointSize() > 0:
@@ -225,6 +227,8 @@ class Sidebar(QFrame):
         super().__init__(parent)
         self.conv_items = {}
         self.current_id = None
+        self._conversations = []
+        self._visible_count = self.PAGE_SIZE
         
         self.setFixedWidth(260)
         self.setStyleSheet("""
@@ -290,8 +294,7 @@ class Sidebar(QFrame):
     
     def set_conversations(self, conversations: list):
         """设置对话列表"""
-        for item in self.conv_items.values():
-            item.deleteLater()
+        self._conversations = conversations
         self.conv_items.clear()
         
         while self.list_layout.count() > 0:
@@ -299,12 +302,22 @@ class Sidebar(QFrame):
             if item.widget():
                 item.widget().deleteLater()
         
-        for conv in conversations:
+        for conv in conversations[:self._visible_count]:
             self._add_item(conv)
+        
+        hidden = len(conversations) - self._visible_count
+        if hidden > 0:
+            more_btn = TransparentPushButton(f"显示更早的对话（还有 {hidden} 个）")
+            more_btn.clicked.connect(self._show_more)
+            self.list_layout.addWidget(more_btn)
         self.list_layout.addStretch()
         
         # 列表项重建后恢复当前对话的高亮
         self._select(self.current_id)
+    
+    def _show_more(self):
+        self._visible_count += self.PAGE_SIZE
+        self.set_conversations(self._conversations)
     
     def add_conversation(self, conv: Conversation):
         """添加新对话"""
@@ -597,8 +610,9 @@ class ChatArea(QWidget):
     def _send(self):
         text = self.input_edit.text().strip()
         if text:
-            self.message_sent.emit(text)
+            # 先清空再发送，发送失败时会把内容填回来
             self.input_edit.clear()
+            self.message_sent.emit(text)
 
 
 class ChatInterface(QWidget):
@@ -616,16 +630,16 @@ class ChatInterface(QWidget):
         self._chat_thread: QThread | None = None
         self._chat_worker: ChatWorker | None = None
 
-        self._current_conv_id: str | None = None
-        self._rendered_message_count: int = 0
-        self._human_refresh_timer = QTimer(self)
+        self._displayed_conv: Conversation | None = None  # 界面当前显示的内容
+        self._refresh_timer = QTimer(self)
         
         self._init_ui()
         self._connect_signals()
         self._load_conversations()
 
-        self._human_refresh_timer.timeout.connect(self._refresh_human_conversation)
-        self._human_refresh_timer.start(1000)
+        # 客服回复、工作台转人工等操作可能来自其他窗口或进程
+        self._refresh_timer.timeout.connect(self._poll_conversation)
+        self._refresh_timer.start(1000)
     
     def _init_ui(self):
         layout = QHBoxLayout(self)
@@ -650,24 +664,51 @@ class ChatInterface(QWidget):
         convs = self.conv_manager.get_all_conversations()
         self.sidebar.set_conversations(convs)
     
-    def _new_conv(self):
-        conv = self.conv_manager.create_conversation()
+    def _show_error(self, title: str, message: str):
+        InfoBar.error(title=title, content=message, parent=self, position=InfoBarPosition.TOP)
+    
+    def _sync_messages(self):
+        """让消息区与当前对话一致，只追加新消息"""
+        conv = self.conv_manager.current_conversation
+        shown = self._displayed_conv
+        self._displayed_conv = conv
+        
+        if conv is None:
+            if shown is not None:
+                self.chat_area.show_welcome()
+            return
+        if shown is conv:
+            return
+        shown_count = len(shown.messages) if shown and shown.id == conv.id else 0
+        if shown is None or shown.id != conv.id or shown_count > len(conv.messages):
+            self.chat_area.load_conversation(conv)
+            return
+        for msg in conv.messages[shown_count:]:
+            self.chat_area.add_message(msg.role, msg.content)
+    
+    def _new_conv(self) -> bool:
+        try:
+            conv = self.conv_manager.create_conversation()
+        except RuntimeError as e:
+            self._show_error("新建失败", str(e))
+            return False
         self.sidebar.add_conversation(conv)
-        self.chat_area.show_welcome()
+        self._sync_messages()
+        return True
     
     def _select_conv(self, conv_id: str):
-        conv = self.conv_manager.set_current_conversation(conv_id)
-        if conv:
-            self.chat_area.load_conversation(conv)
-            self._current_conv_id = conv.id
-            self._rendered_message_count = len(conv.messages)
+        if self.conv_manager.set_current_conversation(conv_id) is None:
+            # 已在其他窗口被删除，从列表中去掉
+            self._load_conversations()
+        self._sync_messages()
     
     def _delete_conv(self, conv_id: str):
-        self.conv_manager.delete_conversation(conv_id)
-        if self.conv_manager.current_conversation is None:
-            self.chat_area.show_welcome()
-            self._current_conv_id = None
-            self._rendered_message_count = 0
+        try:
+            self.conv_manager.delete_conversation(conv_id)
+        except OSError as e:
+            self._show_error("删除失败", str(e))
+            self._load_conversations()
+        self._sync_messages()
     
     def _transfer_to_human(self):
         """转人工客服"""
@@ -690,63 +731,73 @@ class ChatInterface(QWidget):
             )
             return
         
-        # 标记对话为待人工处理
-        conv.transfer_to_human()
-        self.conv_manager._save_conversation(conv)
+        transferred = []
         
-        # 添加系统消息
-        self.conv_manager.add_message("assistant", "📞 您的对话已转接至人工客服，请稍候...")
-        self.chat_area.add_message("assistant", "📞 您的对话已转接至人工客服，请稍候...")
+        def transfer(latest):
+            if latest.in_human_service:
+                return
+            latest.transfer_to_human()
+            latest.add_message("assistant", "📞 您的对话已转接至人工客服，请稍候...")
+            transferred.append(True)
         
-        InfoBar.success(
-            title="转接成功",
-            content="已将对话转接至人工客服队列",
-            parent=self,
-            position=InfoBarPosition.TOP
-        )
-        self._current_conv_id = conv.id
-        self._rendered_message_count = len(conv.messages)
+        try:
+            conv = self.conv_manager.update_conversation(conv.id, transfer)
+        except RuntimeError as e:
+            self._show_error("转接失败", str(e))
+            return
+        
+        self._sync_messages()
+        self._load_conversations()
+        if transferred:
+            InfoBar.success(
+                title="转接成功",
+                content="已将对话转接至人工客服队列",
+                parent=self,
+                position=InfoBarPosition.TOP
+            )
+        elif conv:
+            InfoBar.info(
+                title="已转人工",
+                content="该对话正在等待或接受人工服务，无需重复转接",
+                parent=self,
+                position=InfoBarPosition.TOP
+            )
     
     def _send_message(self, text: str):
         """发送消息 - 标准RAG流程"""
         if self._sending:
             return
-
-        if self.conv_manager.current_conversation is None:
-            self._new_conv()
+        
+        try:
+            if self.conv_manager.add_message("user", text) is None:
+                # 还没有对话，或对话已在其他窗口被删除
+                if not self._new_conv():
+                    self.chat_area.input_edit.setText(text)
+                    return
+                self.conv_manager.add_message("user", text)
+        except RuntimeError as e:
+            self._show_error("发送失败", str(e))
+            self.chat_area.input_edit.setText(text)
+            return
         
         # 记录问题到统计
         try:
-            stats_manager = StatisticsManager()
-            stats_manager.record_question(text)
+            StatisticsManager().record_question(text)
         except Exception:
             pass
         
-        # 检查是否处于人工服务状态
-        conv = self.conv_manager.current_conversation
-        if conv and conv.status in [conv.STATUS_PENDING_HUMAN, conv.STATUS_HUMAN_HANDLING]:
-            # 人工服务中，只添加用户消息，不调用AI
-            self.conv_manager.add_message("user", text)
-            self.chat_area.add_message("user", text)
-            self._load_conversations()
-            self._current_conv_id = conv.id
-            self._rendered_message_count = len(conv.messages)
-            return
-        
-        # 添加用户消息
-        self.conv_manager.add_message("user", text)
-        self.chat_area.add_message("user", text)
+        self._sync_messages()
         self._load_conversations()
-
-        conv_id = self.conv_manager.current_conversation.id if self.conv_manager.current_conversation else None
-        if not conv_id:
+        
+        # 保存消息时已读到最新状态：人工服务中不调用AI
+        conv = self.conv_manager.current_conversation
+        if conv is None or conv.in_human_service:
             return
+        conv_id = conv.id
 
         history = []
-        current = self.conv_manager.get_conversation(conv_id)
-        if current:
-            for msg in current.messages[:-1]:
-                history.append({"role": msg.role, "content": msg.content})
+        for msg in conv.messages[:-1]:
+            history.append({"role": msg.role, "content": msg.content})
 
         self._set_sending(True)
 
@@ -771,18 +822,17 @@ class ChatInterface(QWidget):
         self.chat_area.input_edit.setPlaceholderText("正在生成回复..." if sending else "输入您的问题...")
 
     def _on_ai_finished(self, conv_id: str, response: str, confidence: float, rag_trace: dict = None):
-        conv = self.conv_manager.get_conversation(conv_id)
-        if conv:
-            conv.add_message("assistant", response, confidence=confidence, rag_trace=rag_trace)
-            self.conv_manager._save_conversation(conv)
-
-        if self.conv_manager.current_conversation and self.conv_manager.current_conversation.id == conv_id:
-            self.chat_area.add_message("assistant", response)
-
+        def add_reply(conv):
+            # 生成期间人工客服已接入，就不再插入AI回复
+            if conv.status != Conversation.STATUS_HUMAN_HANDLING:
+                conv.add_message("assistant", response, confidence=confidence, rag_trace=rag_trace)
+        
+        try:
+            self.conv_manager.update_conversation(conv_id, add_reply)
+        except RuntimeError as e:
+            self._show_error("回复保存失败", str(e))
+        self._sync_messages()
         self._load_conversations()
-        if self.conv_manager.current_conversation:
-            self._current_conv_id = self.conv_manager.current_conversation.id
-            self._rendered_message_count = len(self.conv_manager.current_conversation.messages)
 
     def _on_ai_failed(self, message: str):
         InfoBar.error(
@@ -824,39 +874,11 @@ class ChatInterface(QWidget):
         # 旧线程清理完才允许再次发送，避免误取消新任务
         self._set_sending(False)
 
-    def _refresh_human_conversation(self):
-        if self._sending:
-            return
-
+    def _poll_conversation(self):
+        """当前对话在别处有变化时更新界面"""
         conv = self.conv_manager.current_conversation
-        if not conv or not conv.id:
-            return
-
-        if conv.status not in [Conversation.STATUS_PENDING_HUMAN, Conversation.STATUS_HUMAN_HANDLING]:
-            return
-
-        current_id = conv.id
-        if self._current_conv_id != current_id:
-            self._current_conv_id = current_id
-            self._rendered_message_count = len(conv.messages)
-            return
-
-        self.conv_manager._load_conversations()
-        latest = self.conv_manager.get_conversation(current_id)
-        if not latest:
-            return
-
-        new_count = len(latest.messages)
-        if new_count == self._rendered_message_count:
-            return
-
-        if new_count < self._rendered_message_count:
-            self.chat_area.load_conversation(latest)
-            self._rendered_message_count = new_count
-            return
-
-        for msg in latest.messages[self._rendered_message_count:]:
-            self.chat_area.add_message(msg.role, msg.content)
-
-        self._rendered_message_count = new_count
-        self._load_conversations()
+        if conv is not None:
+            self.conv_manager.refresh_conversation(conv.id)
+        if self.conv_manager.current_conversation is not self._displayed_conv:
+            self._sync_messages()
+            self._load_conversations()

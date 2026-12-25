@@ -40,6 +40,7 @@ class Config:
     
     _instance = None
     _config = {}
+    _env_key_from_app = False  # RAGPROJECT_API_KEY 是否由本程序设置
     _encryption_key = None
     _watcher = None
     _change_callbacks: List[Callable] = []
@@ -354,15 +355,20 @@ class Config:
                     self._config["api_key_encrypted"] = ""
                 else:
                     self._config["api_key_encrypted"] = encrypted
-                    if val:
-                        os.environ["RAGPROJECT_API_KEY"] = val
-                    else:
-                        os.environ.pop("RAGPROJECT_API_KEY", None)
+                    self._apply_env_key(val)
                 self._save_config()
             return
         
         self._config[key] = value
         self._save_config()
+    
+    def _apply_env_key(self, value: str) -> None:
+        """让界面里保存的密钥在本次运行中优先于外部环境变量"""
+        self._env_key_from_app = True
+        if value:
+            os.environ["RAGPROJECT_API_KEY"] = value
+        else:
+            os.environ.pop("RAGPROJECT_API_KEY", None)
     
     def get_all(self) -> dict:
         """获取所有配置"""
@@ -424,9 +430,13 @@ class Config:
         # 重新加载配置
         self._load_config()
         
-        # 如果加密密钥没变，恢复它（避免触发不必要的迁移）
-        if old_encrypted and not self._config.get("api_key_encrypted"):
-            self._config["api_key_encrypted"] = old_encrypted
+        # 文件里没有密钥字段时沿用原值；字段存在但为空，表示密钥已被清除
+        self._config.setdefault("api_key_encrypted", old_encrypted)
+        
+        # 本进程保存过密钥时，环境变量里还是旧值，要换成其他进程刚保存的新密钥
+        new_encrypted = self._config.get("api_key_encrypted", "")
+        if self._env_key_from_app and new_encrypted != old_encrypted:
+            self._apply_env_key(self._decrypt_secret(new_encrypted) or "")
         
         # 通知所有注册的回调
         for callback in self._change_callbacks:

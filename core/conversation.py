@@ -8,9 +8,9 @@ import json
 import uuid
 import logging
 from datetime import datetime
-from typing import List, Dict, Optional, Tuple
+from typing import Callable, List, Dict, Optional, Tuple
 
-from core.file_lock import FileLock, atomic_write_json, quarantine_file
+from core.file_lock import FileLock, atomic_write_json, quarantine_file, remove_file
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +81,11 @@ class Conversation:
             self.title = content[:20] + ("..." if len(content) > 20 else "")
         return message
     
+    @property
+    def in_human_service(self) -> bool:
+        """是否已转人工（等待接入或处理中）"""
+        return self.status in (self.STATUS_PENDING_HUMAN, self.STATUS_HUMAN_HANDLING)
+    
     def transfer_to_human(self):
         """转人工客服"""
         self.status = self.STATUS_PENDING_HUMAN
@@ -99,7 +104,7 @@ class Conversation:
     
     def mark_resolved(self):
         """标记为已解决；人工服务中的对话同时结束人工服务"""
-        if self.status in (self.STATUS_PENDING_HUMAN, self.STATUS_HUMAN_HANDLING):
+        if self.in_human_service:
             self.close_human_service()
             return
         self.status = self.STATUS_RESOLVED
@@ -139,12 +144,13 @@ class Conversation:
 
 
 class ConversationManager:
-    """对话管理器 - 支持分页加载"""
+    """对话管理器
+
+    每个对话一个文件。客户窗口和管理后台可能是两个进程，因此所有修改都通过
+    update_conversation 完成：先读取文件里的最新内容，再修改并写回。
+    """
     
     _instance = None
-    
-    # 分页配置
-    DEFAULT_PAGE_SIZE = 20
     
     def __new__(cls):
         if cls._instance is None:
@@ -154,101 +160,127 @@ class ConversationManager:
     
     def _init_manager(self):
         """初始化管理器"""
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.data_dir = os.path.join(base_dir, "data", "conversations")
+        os.makedirs(self.data_dir, exist_ok=True)
         self.conversations: Dict[str, Conversation] = {}
         self.current_conversation: Optional[Conversation] = None
-        self._conversation_ids: List[str] = []  # 按时间排序的ID列表
-        self._load_conversations()
+        # 对话ID -> 已加载文件的 (修改时间, 大小)，没变化的文件不重复读取
+        self._signatures: Dict[str, Tuple[int, int]] = {}
+        self.load_conversations()
     
-    def _get_data_dir(self) -> str:
-        """获取数据目录"""
-        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        data_dir = os.path.join(base_dir, "data", "conversations")
-        os.makedirs(data_dir, exist_ok=True)
-        return data_dir
+    def _get_filepath(self, conv_id: str) -> str:
+        return os.path.join(self.data_dir, f"{conv_id}.json")
     
-    def _load_conversations(self) -> None:
-        """加载所有对话（优化：只加载元数据，延迟加载消息）"""
-        current_id = self.current_conversation.id if self.current_conversation else None
-        self.conversations.clear()
-        self._conversation_ids.clear()
-        data_dir = self._get_data_dir()
-        
-        # 收集所有对话文件信息
-        conv_files = []
-        for filename in os.listdir(data_dir):
-            if filename.endswith(".json"):
-                filepath = os.path.join(data_dir, filename)
-                try:
-                    # 只读取文件修改时间，不加载内容
-                    mtime = os.path.getmtime(filepath)
-                    conv_id = filename[:-5]  # 去掉 .json
-                    conv_files.append((conv_id, filepath, mtime))
-                except:
-                    continue
-        
-        # 按修改时间排序
-        conv_files.sort(key=lambda x: x[2], reverse=True)
-        
-        # 只加载最近的对话（分页）
-        for conv_id, filepath, mtime in conv_files[:self.DEFAULT_PAGE_SIZE * 2]:
-            try:
-                with open(filepath, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                conv = Conversation.from_dict(data)
-                self.conversations[conv.id] = conv
-                self._conversation_ids.append(conv.id)
-            except OSError:
-                logger.warning("读取对话失败: %s", filepath)
-            except (ValueError, KeyError, TypeError, AttributeError):
-                # JSON 损坏或缺少必要字段
-                logger.exception("对话文件已损坏")
-                quarantine_file(filepath)
-
-        if current_id and current_id in self.conversations:
-            self.current_conversation = self.conversations[current_id]
-        elif current_id:
+    def _store(self, conv: Conversation, signature: Tuple[int, int]):
+        """更新内存中的对话"""
+        self.conversations[conv.id] = conv
+        self._signatures[conv.id] = signature
+        if self.current_conversation and self.current_conversation.id == conv.id:
+            self.current_conversation = conv
+    
+    def _forget(self, conv_id: str):
+        """从内存中移除对话"""
+        self.conversations.pop(conv_id, None)
+        self._signatures.pop(conv_id, None)
+        if self.current_conversation and self.current_conversation.id == conv_id:
             self.current_conversation = None
     
-    def _save_conversation(self, conversation: Conversation) -> None:
-        """保存对话（带文件锁）"""
-        data_dir = self._get_data_dir()
-        filepath = os.path.join(data_dir, f"{conversation.id}.json")
+    def load_conversations(self) -> None:
+        """加载全部对话，只读取新增或有变化的文件"""
+        found = set()
+        with os.scandir(self.data_dir) as entries:
+            for entry in entries:
+                if entry.name.endswith(".json"):
+                    conv_id = entry.name[:-5]
+                    found.add(conv_id)
+                    self.refresh_conversation(conv_id)
+        
+        for conv_id in set(self.conversations) - found:
+            self._forget(conv_id)
+    
+    def refresh_conversation(self, conv_id: str) -> Optional[Conversation]:
+        """文件有变化时重新读取单个对话；对话已被删除时返回 None"""
+        filepath = self._get_filepath(conv_id)
         try:
-            # 使用文件锁保护写入
-            lock = FileLock(filepath, timeout=5.0)
-            with lock:
-                atomic_write_json(filepath, conversation.to_dict())
-        except TimeoutError:
-            logger.error("保存对话失败：无法获取文件锁")
-        except IOError as e:
+            signature = self._get_signature(filepath)
+            if signature != self._signatures.get(conv_id):
+                self._store(self._read_file(conv_id), signature)
+        except FileNotFoundError:
+            self._forget(conv_id)
+        except OSError:
+            logger.warning("读取对话失败: %s", filepath)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            # JSON 损坏或缺少必要字段
+            logger.exception("对话文件已损坏")
+            quarantine_file(filepath)
+            self._forget(conv_id)
+        return self.conversations.get(conv_id)
+    
+    @staticmethod
+    def _get_signature(filepath: str) -> Tuple[int, int]:
+        stat = os.stat(filepath)
+        return stat.st_mtime_ns, stat.st_size
+    
+    def _read_file(self, conv_id: str) -> Conversation:
+        with open(self._get_filepath(conv_id), 'r', encoding='utf-8') as f:
+            conv = Conversation.from_dict(json.load(f))
+        conv.id = conv_id
+        return conv
+    
+    def update_conversation(self, conv_id: str, change: Callable[[Conversation], None]) -> Optional[Conversation]:
+        """修改对话并保存
+        
+        Args:
+            conv_id: 对话ID
+            change: 修改函数，参数是文件中最新的对话
+        
+        Returns:
+            修改后的对话，对话已被删除时返回 None
+        
+        Raises:
+            RuntimeError: 保存失败，内存和文件都保持原样
+        """
+        filepath = self._get_filepath(conv_id)
+        try:
+            with FileLock(filepath, timeout=5.0):
+                conv = self._read_file(conv_id)
+                change(conv)
+                atomic_write_json(filepath, conv.to_dict())
+                self._store(conv, self._get_signature(filepath))
+                return conv
+        except FileNotFoundError:
+            self._forget(conv_id)
+            return None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             logger.exception("保存对话失败")
+            raise RuntimeError("对话保存失败，请稍后重试") from e
     
     def create_conversation(self) -> Conversation:
         """创建新对话"""
         conv = Conversation()
-        self.conversations[conv.id] = conv
+        filepath = self._get_filepath(conv.id)
+        try:
+            atomic_write_json(filepath, conv.to_dict())
+            self._store(conv, self._get_signature(filepath))
+        except OSError as e:
+            logger.exception("创建对话失败")
+            raise RuntimeError("对话保存失败，请稍后重试") from e
         self.current_conversation = conv
-        self._save_conversation(conv)
         return conv
     
     def get_conversation(self, conv_id: str) -> Optional[Conversation]:
         """获取对话"""
         return self.conversations.get(conv_id)
     
-    def delete_conversation(self, conv_id: str) -> bool:
-        """删除对话"""
-        if conv_id in self.conversations:
-            del self.conversations[conv_id]
-            data_dir = self._get_data_dir()
-            filepath = os.path.join(data_dir, f"{conv_id}.json")
-            if os.path.exists(filepath):
-                os.remove(filepath)
-            # 同步清理session_status.json
-            self._cleanup_session_status(conv_id)
-            if self.current_conversation and self.current_conversation.id == conv_id:
-                self.current_conversation = None
-            return True
-        return False
+    def delete_conversation(self, conv_id: str) -> None:
+        """删除对话，文件无法删除时抛出 OSError"""
+        filepath = self._get_filepath(conv_id)
+        # 与 update_conversation 使用同一把锁，避免删除后又被正在进行的保存写回来
+        with FileLock(filepath, timeout=5.0):
+            remove_file(filepath)
+        self._forget(conv_id)
+        self._cleanup_session_status(conv_id)
     
     def _cleanup_session_status(self, conv_id: str):
         """清理session_status.json中的记录"""
@@ -272,47 +304,31 @@ class ConversationManager:
             reverse=True
         )
     
-    def get_conversations_page(self, page: int = 1, page_size: int = None) -> Tuple[List[Conversation], int]:
-        """分页获取对话列表
-        
-        Args:
-            page: 页码（从1开始）
-            page_size: 每页数量
-        
-        Returns:
-            (对话列表, 总页数)
-        """
-        page_size = page_size or self.DEFAULT_PAGE_SIZE
-        all_convs = self.get_all_conversations()
-        
-        total_pages = (len(all_convs) + page_size - 1) // page_size
-        start = (page - 1) * page_size
-        end = start + page_size
-        
-        return all_convs[start:end], total_pages
-    
     def get_conversation_count(self) -> int:
         """获取对话总数"""
         return len(self.conversations)
     
     def set_current_conversation(self, conv_id: str) -> Optional[Conversation]:
-        """设置当前对话"""
-        conv = self.get_conversation(conv_id)
+        """设置当前对话，对话已被删除时返回 None 且不切换"""
+        conv = self.refresh_conversation(conv_id)
         if conv:
             self.current_conversation = conv
         return conv
     
     def add_message(self, role: str, content: str, confidence: float = None, rag_trace: dict = None) -> Optional[Message]:
-        """向当前对话添加消息"""
-        if self.current_conversation:
-            conv_id = self.current_conversation.id
-            latest = self.conversations.get(conv_id)
-            if latest is not None and latest is not self.current_conversation:
-                self.current_conversation = latest
-            if role == "user":
-                # 清掉旧版本留下的"已解决"标记
-                self._cleanup_session_status(conv_id)
-            message = self.current_conversation.add_message(role, content, confidence, rag_trace=rag_trace)
-            self._save_conversation(self.current_conversation)
-            return message
-        return None
+        """向当前对话添加消息
+        
+        没有当前对话，或对话已被其他窗口删除时返回 None；保存失败抛出 RuntimeError。
+        """
+        if not self.current_conversation:
+            return None
+        conv = self.update_conversation(
+            self.current_conversation.id,
+            lambda c: c.add_message(role, content, confidence, rag_trace=rag_trace)
+        )
+        if not conv:
+            return None
+        if role == "user":
+            # 清掉旧版本留下的"已解决"标记
+            self._cleanup_session_status(conv.id)
+        return conv.messages[-1]

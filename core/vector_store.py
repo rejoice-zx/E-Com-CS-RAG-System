@@ -14,8 +14,10 @@
 
 import os
 import json
+import threading
 import numpy as np
 import logging
+from functools import wraps
 from typing import List, Tuple, Optional, Dict
 from enum import Enum
 
@@ -29,6 +31,15 @@ try:
 except ImportError:
     FAISS_AVAILABLE = False
     logger.warning("faiss-cpu未安装，将使用简单的numpy检索")
+
+
+def _synchronized(method):
+    """同一时间只允许一个线程操作索引（界面线程和后台同步、重建线程共用）"""
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapper
 
 
 class IndexType(Enum):
@@ -60,6 +71,7 @@ class VectorStore:
             return
         self._initialized = True
         
+        self._lock = threading.RLock()
         self._dimension = 1024  # 默认维度，会根据实际embedding动态调整
         self._index = None
         self._index_type: IndexType = IndexType.FLAT
@@ -248,6 +260,7 @@ class VectorStore:
             except Exception as e:
                 logger.exception("保存FAISS索引失败")
     
+    @_synchronized
     def add_vector(self, item_id: str, vector: List[float]) -> bool:
         """
         添加向量
@@ -365,6 +378,7 @@ class VectorStore:
             logger.exception("训练IVF索引失败")
             return False
     
+    @_synchronized
     def remove_vector(self, item_id: str) -> bool:
         """
         删除向量（标记删除，实际不从FAISS移除）
@@ -398,17 +412,20 @@ class VectorStore:
         
         return True
 
-    def remove_vectors_by_prefix(self, prefix: str) -> int:
+    @_synchronized
+    def remove_vectors_by_prefix(self, prefix: str, keep: Tuple[str, ...] = ()) -> int:
+        """删除指定前缀的向量，keep 中的除外"""
         if not prefix:
             return 0
         keys = list(self._reverse_map.keys())
         removed = 0
         for k in keys:
-            if k == prefix or k.startswith(prefix):
+            if k.startswith(prefix) and k not in keep:
                 if self.remove_vector(k):
                     removed += 1
         return removed
     
+    @_synchronized
     def search(self, query_vector: List[float], top_k: int = 5) -> List[Tuple[str, float]]:
         """
         搜索相似向量
@@ -519,11 +536,13 @@ class VectorStore:
         scores.sort(key=lambda x: x[1], reverse=True)
         return scores[:top_k]
     
+    @_synchronized
     def save(self):
         """保存索引到磁盘"""
         self._save_index()
         logger.info("向量索引已保存，共%s条", len(self._id_map))
     
+    @_synchronized
     def clear(self):
         """清空索引"""
         self._create_index(self._dimension, embedding_model=self._get_current_embedding_model())
@@ -535,6 +554,7 @@ class VectorStore:
         if hasattr(self, '_vectors'):
             self._vectors = []
     
+    @_synchronized
     def replace_all(self, entries: List[Tuple[str, List[float]]]) -> bool:
         """用一批新向量整体替换索引并存盘；数据有误时保留原索引
         

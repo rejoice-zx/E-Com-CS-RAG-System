@@ -148,6 +148,7 @@ class StatisticsManager:
             # 获取对话统计
             from core.conversation import ConversationManager
             conv_manager = ConversationManager()
+            conv_manager.load_conversations()
             conversations = conv_manager.get_all_conversations()
             
             stats.total_conversations = len(conversations)
@@ -245,6 +246,7 @@ class StatisticsManager:
         try:
             from core.conversation import ConversationManager
             conv_manager = ConversationManager()
+            conv_manager.load_conversations()
             conversations = conv_manager.get_all_conversations()
             
             now = datetime.now()

@@ -13,13 +13,14 @@ import os
 
 from qfluentwidgets import (
     CardWidget, BodyLabel, TitleLabel, SubtitleLabel,
-    PushButton, PrimaryPushButton, TransparentTogglePushButton,
+    PushButton, PrimaryPushButton, TransparentPushButton, TransparentTogglePushButton,
     ComboBox, InfoBar, InfoBarPosition, FluentIcon,
     MessageBox
 )
 
 from core.shared_data import KnowledgeStore
 from core.conversation import ConversationManager, Conversation
+from ui.elided_label import ElidedLabel
 from ui.markdown_renderer import set_markdown
 
 # 平均置信度低于此值的会话归为"低置信度"，与 RAG 追溯面板的分级一致
@@ -91,16 +92,16 @@ class ConversationSessionItem(CardWidget):
             self.delete_btn.mousePressEvent = lambda e: self.delete_clicked.emit(self.conv_id)
             top.addWidget(self.delete_btn)
         
-        time_label = BodyLabel(conv_data.get("timestamp", ""))
+        timestamp = conv_data.get("timestamp", "")
+        time_label = BodyLabel(timestamp[5:16])  # 月-日 时:分
+        time_label.setToolTip(timestamp)
         time_label.setStyleSheet("color: gray; font-size: 11px;")
         top.addWidget(time_label)
         
         layout.addLayout(top)
         
         # 对话标题/第一条消息预览
-        title = conv_data.get("title", "新对话")
-        title_text = title[:25] + "..." if len(title) > 25 else title
-        title_label = BodyLabel(f"📋 {title_text}")
+        title_label = ElidedLabel(f"📋 {conv_data.get('title', '新对话')}")
         title_label.setStyleSheet("font-weight: bold;")
         layout.addWidget(title_label)
         
@@ -122,12 +123,15 @@ class SessionListPanel(QFrame):
     session_selected = Signal(object)
     sessions_reloaded = Signal()
     
+    PAGE_SIZE = 50  # 列表每次显示的数量
+    
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedWidth(300)
         self.setStyleSheet("SessionListPanel { background-color: transparent; border-right: 1px solid rgba(0,0,0,0.1); }")
         
         self.conv_manager = ConversationManager()
+        self._visible_count = self.PAGE_SIZE
         self._fs_watcher = QFileSystemWatcher(self)
         self._refresh_debounce = QTimer(self)
         self._refresh_debounce.setSingleShot(True)
@@ -163,30 +167,14 @@ class SessionListPanel(QFrame):
         self.refresh()
 
     def _setup_fs_watch(self):
-        data_dir = self.conv_manager._get_data_dir()
-        if data_dir and os.path.isdir(data_dir):
-            self._fs_watcher.addPath(data_dir)
-        self._reset_watch_files()
+        # 每次保存都会替换文件，监听目录即可发现变化
+        self._fs_watcher.addPath(self.conv_manager.data_dir)
         self._fs_watcher.directoryChanged.connect(self._on_conversations_changed)
-        self._fs_watcher.fileChanged.connect(self._on_conversations_changed)
-
-    def _reset_watch_files(self):
-        existing = set(self._fs_watcher.files())
-        if existing:
-            self._fs_watcher.removePaths(list(existing))
-
-        data_dir = self.conv_manager._get_data_dir()
-        if not data_dir or not os.path.isdir(data_dir):
-            return
-
-        for filename in os.listdir(data_dir):
-            if filename.endswith(".json"):
-                filepath = os.path.join(data_dir, filename)
-                if os.path.isfile(filepath):
-                    self._fs_watcher.addPath(filepath)
 
     def _on_conversations_changed(self, _path: str):
-        self._refresh_debounce.start(120)
+        # 页面不可见时不刷新，切换回来会重新加载
+        if self.isVisible():
+            self._refresh_debounce.start(120)
     
     def _load_sessions(self):
         """加载会话数据 - 从对话历史中获取"""
@@ -252,6 +240,11 @@ class SessionListPanel(QFrame):
             return {}
     
     def _filter_changed(self, _filter_text: str):
+        self._visible_count = self.PAGE_SIZE
+        self._refresh_list()
+    
+    def _show_more(self):
+        self._visible_count += self.PAGE_SIZE
         self._refresh_list()
     
     def _refresh_list(self):
@@ -261,12 +254,18 @@ class SessionListPanel(QFrame):
             if item.widget():
                 item.widget().deleteLater()
         
-        for data in self.session_data:
-            if filter_text == "全部" or data.get("status") == filter_text:
-                item = ConversationSessionItem(data)
-                item.item_clicked.connect(self._on_item_clicked)
-                item.delete_clicked.connect(self._on_delete_clicked)
-                self.list_layout.addWidget(item)
+        matched = [d for d in self.session_data if filter_text == "全部" or d.get("status") == filter_text]
+        for data in matched[:self._visible_count]:
+            item = ConversationSessionItem(data)
+            item.item_clicked.connect(self._on_item_clicked)
+            item.delete_clicked.connect(self._on_delete_clicked)
+            self.list_layout.addWidget(item)
+        
+        hidden = len(matched) - self._visible_count
+        if hidden > 0:
+            more_btn = TransparentPushButton(f"显示更早的会话（还有 {hidden} 个）")
+            more_btn.clicked.connect(self._show_more)
+            self.list_layout.addWidget(more_btn)
         
         self.list_layout.addStretch()
     
@@ -293,8 +292,7 @@ class SessionListPanel(QFrame):
     
     def refresh(self):
         """刷新列表"""
-        self.conv_manager._load_conversations()
-        self._reset_watch_files()
+        self.conv_manager.load_conversations()
         self._load_sessions()
         self.sessions_reloaded.emit()
 
@@ -429,12 +427,13 @@ class ConversationPanel(QFrame):
         """读取最新的会话，修改后保存；会话已被删除时提示并返回 False"""
         if not self.current_conv:
             return False
-        self.conv_manager._load_conversations()
-        conv = self.conv_manager.get_conversation(self.current_conv.get("id"))
-        if conv:
-            change(conv)
-            self.conv_manager._save_conversation(conv)
-        else:
+        try:
+            conv = self.conv_manager.update_conversation(self.current_conv.get("id"), change)
+        except RuntimeError as e:
+            InfoBar.error(title="操作失败", content=str(e), parent=self, position=InfoBarPosition.TOP)
+            self._update_buttons()
+            return False
+        if not conv:
             InfoBar.warning(
                 title="操作失败",
                 content="该会话已不存在",
