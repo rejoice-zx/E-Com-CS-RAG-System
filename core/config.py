@@ -35,6 +35,13 @@ else:
     DPAPI_AVAILABLE = False
 
 
+# 旧版本界面里的模型名，实际调用的一直是右侧的模型
+EMBEDDING_MODEL_ALIASES = {
+    "m3e-base": "bge-m3",
+    "text-embedding-ada-002": "bge-large-zh",
+}
+
+
 class Config:
     """配置管理类"""
     
@@ -111,6 +118,9 @@ class Config:
         else:
             self._config = self._get_default_config()
             self._save_config()
+
+        model = self._config.get("embedding_model")
+        self._config["embedding_model"] = EMBEDDING_MODEL_ALIASES.get(model, model) or "bge-large-zh"
 
         # 迁移旧的DPAPI加密密钥到新的Fernet加密
         if isinstance(self._config, dict):

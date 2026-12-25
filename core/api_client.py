@@ -14,7 +14,7 @@ import json
 import random
 import time
 import logging
-from typing import Optional, Callable, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 from core.config import Config
 from core.rate_limiter import RateLimiter
 from core.performance import PerformanceMonitor
@@ -64,7 +64,6 @@ class APIClient:
     def _init_client(self):
         """初始化客户端"""
         self.config = Config()
-        self._callback: Optional[Callable] = None
         self._rate_limiter = RateLimiter()
         self._perf_monitor = PerformanceMonitor()
         self._provider: Optional[BaseLLMProvider] = None
@@ -168,59 +167,18 @@ class APIClient:
         api_key = self.config.get("api_key", "")
         return bool(api_key) and self._provider is not None
     
-    def set_response_callback(self, callback: Callable[[str], None]) -> None:
-        """设置响应回调函数"""
-        self._callback = callback
-    
-    def send_messages(self, messages: list, history_len: int = 0, context_len: int = 0) -> str:
-        if self.is_configured():
-            return self._call_api_messages(messages, history_len=history_len, context_len=context_len)
-
-        last_user = ""
-        for m in reversed(messages or []):
-            if isinstance(m, dict) and m.get("role") == "user" and m.get("content"):
-                last_user = str(m.get("content"))
-                break
-        return self._get_mock_response(last_user)
-
-    def send_message(self, message: str, history: list = None, context: str = None) -> str:
-        """
-        发送消息并获取回复
-        
-        Args:
-            message: 用户消息
-            history: 历史消息列表，每项为 {"role": "user/assistant", "content": "..."}
-            context: RAG检索到的上下文内容
+    def chat(self, messages: list, history_len: int = 0, context_len: int = 0) -> Tuple[str, Optional[str]]:
+        """调用模型生成回复
         
         Returns:
-            AI回复内容
+            (给客户看的回复, 失败原因)，成功时失败原因为 None
         """
-        from core.shared_data import (
-            build_system_prompt,
-            build_messages,
-            trim_history,
-            truncate_text,
-        )
+        if not self.is_configured():
+            return "抱歉，AI 客服尚未启用，请转人工客服。", "未配置 API 密钥"
+        return self._call_api_messages(messages, history_len=history_len, context_len=context_len)
 
-        max_history_messages = self.config.get("history_max_messages", 12)
-        max_history_chars = self.config.get("history_max_chars", 6000)
-        max_context_chars = self.config.get("context_max_chars", 4000)
-
-        context_text = truncate_text(context, max_context_chars) if context else None
-        system_prompt = build_system_prompt(context_text)
-        trimmed_history = trim_history(history, max_history_messages, max_history_chars)
-        messages = build_messages(system_prompt, message, trimmed_history)
-
-        if self.is_configured():
-            return self._call_api_messages(
-                messages,
-                history_len=len(trimmed_history),
-                context_len=len(context_text) if context_text else 0,
-            )
-
-        return self._get_mock_response(message)
-    
-    def _call_api_messages(self, messages: list, history_len: int = 0, context_len: int = 0) -> str:
+    def _call_api_messages(self, messages: list, history_len: int = 0,
+                           context_len: int = 0) -> Tuple[str, Optional[str]]:
         """调用API（带重试和限流）"""
         last_error = None
         
@@ -229,9 +187,9 @@ class APIClient:
                 # 限流检查
                 if not self._rate_limiter.acquire_chat(timeout=30.0):
                     logger.warning("API限流：请求过于频繁，请稍后重试")
-                    return "抱歉，请求过于频繁，请稍后重试。"
+                    return "抱歉，请求过于频繁，请稍后重试。", "请求过于频繁"
                 
-                return self._do_api_call(messages, history_len, context_len)
+                return self._do_api_call(messages, history_len, context_len), None
                 
             except LLMProviderError as e:
                 last_error = e
@@ -250,7 +208,7 @@ class APIClient:
         
         # 所有重试都失败
         error_msg = str(last_error) if last_error else "未知错误"
-        return f"抱歉，服务暂时不可用：{error_msg}"
+        return f"抱歉，服务暂时不可用：{error_msg}", error_msg
     
     def _do_api_call(self, messages: list, history_len: int = 0, context_len: int = 0) -> str:
         """执行实际的API调用"""
@@ -296,26 +254,6 @@ class APIClient:
                 "history_len": history_len,
                 "context_len": context_len
             })
-    
-    def _get_mock_response(self, message: str) -> str:
-        """生成模拟回复（未配置API时使用）"""
-        
-        mock_responses = {
-            "退货": '关于退货问题，您可以在收到商品后7天内申请无理由退货。请确保商品完好、不影响二次销售。您可以在"我的订单"中找到对应订单，点击"申请退货"按钮进行操作。',
-            "退款": "退款一般会在1-3个工作日内原路返回到您的支付账户。如果超过时间仍未收到，请检查您的账户明细，或联系您的银行确认。",
-            "物流": "您可以在订单详情页查看物流信息。一般情况下，普通快递3-5天到达，加急快递1-2天到达。",
-            "发货": "我们会在下单后24小时内发货（节假日顺延）。发货后您会收到短信通知。",
-            "优惠": "目前我们有以下优惠活动：\n1. 新用户首单立减10元\n2. 满200减30\n3. 部分商品限时折扣",
-            "尺码": "关于尺码选择，建议您参考商品详情页的尺码表。",
-            "质量": "我们所有商品都经过严格质量检测。如有质量问题，请在收货后48小时内反馈。",
-            "支付": "我们支持支付宝、微信支付、银联支付等多种支付方式。"
-        }
-        
-        for keyword, response in mock_responses.items():
-            if keyword in message:
-                return response + "\n\n[提示：当前为模拟回复，请在设置中配置API密钥以获得更智能的回答]"
-        
-        return f"您好！关于您的问题，请在设置中配置API密钥以获得更智能的回答。\n\n[当前未配置API，显示模拟回复]"
     
     def get_recommended_questions(self) -> list:
         """获取推荐问题列表"""

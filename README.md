@@ -36,6 +36,8 @@
   - 默认使用 `faiss-cpu` 构建向量索引
   - 使用 Flat 索引做精确检索
   - 向量检索不可用时（未安装 FAISS、未配置 API Key、接口报错等），自动改用关键词检索
+- 演示模式
+  - 没有配置 API Key 时，直接用知识库里最匹配的答案回复，并注明「演示模式」
 - API Key 存储与加密
   - 优先使用 `cryptography`（Fernet + PBKDF2）在本机加密保存
   - Windows 平台上可降级到 DPAPI
@@ -143,6 +145,7 @@ python run_admin.py
 │   ├── chat_interface.py     # 聊天区域与侧边栏
 │   ├── markdown_renderer.py  # Markdown 渲染（各对话页面共用）
 │   ├── elided_label.py       # 单行省略标签（列表卡片共用）
+│   ├── notice.py             # 知识、商品保存后的提示
 │   ├── main_window.py        # 管理后台主窗口
 │   ├── login_dialog.py       # 登录对话框
 │   ├── workbench_interface.py# AI 工作台
@@ -217,8 +220,9 @@ python run_admin.py
 - `model_name`：使用的模型名称（支持自定义）
 - `api_timeout`：API 请求超时时间（秒）
 - `embedding_model`：Embedding 模型，实际调用的模型如下，切换后需要重建向量索引
-  - `bge-large-zh`、`text-embedding-ada-002` → `BAAI/bge-large-zh-v1.5`
-  - `m3e-base` → `BAAI/bge-m3`
+  - `bge-large-zh` → `BAAI/bge-large-zh-v1.5`
+  - `bge-m3` → `BAAI/bge-m3`
+  - 旧配置里的 `text-embedding-ada-002`、`m3e-base` 会自动对应到上面两个，实际调用的模型不变
 - `chunk_size`：知识文本分块大小（字符数）
 - `chunk_overlap`：相邻分块重叠长度，须小于 `chunk_size`（界面限制为不超过它的一半）
 - `retrieval_top_k`：每次检索返回的向量最近邻数量
@@ -282,6 +286,8 @@ python main.py
 - `data/vectors_map.json`：向量 ID 与知识条目 ID 的映射
 
 索引不会自动重建。删除这两个文件、更换 Embedding 模型或修改分块参数后，请到「知识库管理」页点击「重建向量索引」。
+
+更换模型后、重建之前，检索会改用关键词匹配，新增的知识也不会写入旧索引；「知识库管理」页会显示需要重建的原因。在后台重建后，正在运行的客户窗口会自动使用新索引。
 
 重建时会先算好全部向量，再替换旧索引；如果中途断网或接口报错，原有索引会保留。
 
@@ -387,7 +393,7 @@ python -m compileall -q .
 - 虚拟环境目录（`.venv/`、`venv/` 等）
 - `logs/`（日志）
 - `data/`（运行时数据、索引、锁文件等）
-- `data_backup_*`（备份目录）
+- `data_backup_*`、`backups/`（备份目录）
 - Python 缓存文件（`__pycache__/`、`*.pyc`、`*.pyo`）
 
 首次提交前建议检查：
@@ -521,7 +527,7 @@ git grep -n \"API_KEY\\|OPENAI\\|SILICONFLOW\\|sk-\\|Bearer \" -- . \
 
 ![知识库管理](image/知识库管理.jpg)
 
-支持知识条目增删改查、分类筛选、搜索、RAG 参数调整以及重建向量索引。
+支持知识条目增删改查、分类筛选、搜索、RAG 参数调整以及重建向量索引。分类和搜索可以同时使用；RAG 参数修改后会自动保存。
 
 ### 商品管理
 
@@ -545,7 +551,11 @@ git grep -n \"API_KEY\\|OPENAI\\|SILICONFLOW\\|sk-\\|Bearer \" -- . \
 
 ![性能监控](image/性能监控.jpg)
 
-展示 Embedding、检索、接口调用等关键环节的性能指标与耗时统计。
+展示 Embedding、检索、接口调用等关键环节的性能指标与耗时统计。数据从程序启动时开始累计，只包含本程序产生的操作：从客户窗口打开的后台能看到客户问答的数据，用 `run_admin.py` 单独启动的后台看不到。
+
+- 模型接口请求数、接口成功率：只统计对话和向量化接口，不含本地检索
+- AI 回复平均耗时：只统计对话接口
+- 还没有数据时显示「-」
 
 ### 数据统计
 
@@ -557,4 +567,4 @@ git grep -n \"API_KEY\\|OPENAI\\|SILICONFLOW\\|sk-\\|Bearer \" -- . \
 
 ![日志管理](image/日志管理.jpg)
 
-提供运行日志查看与筛选功能，便于排查异常与审计操作记录。
+提供运行日志查看与筛选功能，便于排查异常与审计操作记录。级别和搜索可以同时使用，报错的详细信息会跟随所属的那条日志一起显示。「清理旧日志」只删除 7 天前的轮转文件（如 `app.log.1`）。

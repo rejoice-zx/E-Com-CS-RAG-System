@@ -273,6 +273,13 @@ class AuthManager:
         """拒绝注册申请"""
         self._update(self._pending_file, lambda pending: pending.pop(username, None))
     
+    def is_default_password_unchanged(self) -> bool:
+        """默认管理员是否还没改过初始密码"""
+        try:
+            return bool(self.get_users().get("admin", {}).get("must_change_password"))
+        except AccountError:
+            return False
+    
     def login(self, username: str, password: str) -> tuple:
         """登录验证
         Returns: (success: bool, message: str, require_password_change: bool, role: str)
@@ -472,7 +479,7 @@ class LoginDialog(QDialog):
         self.auth = AuthManager()
         self._login_in_progress = False
         self.setWindowTitle("管理后台登录")
-        self.setFixedSize(400, 480)
+        self.setFixedSize(400, 540)
         # 保留关闭按钮，移除帮助按钮
         self.setWindowFlags(
             Qt.Dialog | Qt.WindowCloseButtonHint | Qt.WindowTitleHint
@@ -513,6 +520,7 @@ class LoginDialog(QDialog):
         
         # 默认提示
         hint = BodyLabel("默认账号: admin / admin123")
+        hint.setVisible(self.auth.is_default_password_unchanged())
         hint.setAlignment(Qt.AlignCenter)
         hint.setStyleSheet("color: #999; font-size: 11px;")
         layout.addWidget(hint)
@@ -558,7 +566,7 @@ class LoginDialog(QDialog):
     def _create_register_page(self):
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setSpacing(20)
+        layout.setSpacing(12)
         
         # 用户名
         self.reg_username = LineEdit()
@@ -602,7 +610,6 @@ class LoginDialog(QDialog):
         switch_label = BodyLabel("已有账号？")
         switch_layout.addWidget(switch_label)
         switch_btn = PushButton("返回登录")
-        switch_btn.setFixedSize(90,32)
         switch_btn.clicked.connect(lambda: self.stack.setCurrentIndex(0))
         switch_layout.addWidget(switch_btn)
         switch_layout.addStretch()

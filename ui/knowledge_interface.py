@@ -8,10 +8,10 @@
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFrame,
-    QScrollArea, QTableWidgetItem, QHeaderView, 
+    QScrollArea, QListWidgetItem, QTableWidgetItem, QHeaderView, 
     QAbstractItemView, QDialog, QFormLayout
 )
-from PySide6.QtCore import Qt, Signal, QThread, QObject
+from PySide6.QtCore import Qt, Signal, QThread, QObject, QTimer
 
 from qfluentwidgets import (
     CardWidget, BodyLabel, TitleLabel, SubtitleLabel,
@@ -25,6 +25,7 @@ from core.shared_data import KnowledgeStore, KnowledgeItem
 from core.ui_utils import ProgressThrottler, track_thread
 from core.validators import KnowledgeValidator, Validators
 from core.search import AdvancedSearch, SearchMode
+from ui.notice import show_saved
 
 
 class RebuildIndexWorker(QObject):
@@ -71,7 +72,7 @@ class AddKnowledgeDialog(QDialog):
         self.is_edit = knowledge_item is not None
         
         self.setWindowTitle("编辑知识" if self.is_edit else "添加知识")
-        self.setFixedSize(550, 450)
+        self.setFixedSize(550, 560)
         self.setModal(True)  # 设置为模态对话框
         self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)  # 置顶显示
         self.setStyleSheet("""
@@ -108,7 +109,7 @@ class AddKnowledgeDialog(QDialog):
         a_layout.addWidget(BodyLabel("💬 答案："))
         self.answer_edit = TextEdit()
         self.answer_edit.setPlaceholderText("输入标准答案...")
-        self.answer_edit.setFixedHeight(100)
+        self.answer_edit.setMinimumHeight(110)
         a_layout.addWidget(self.answer_edit)
         layout.addWidget(a_card)
         
@@ -219,6 +220,7 @@ class KnowledgeTreePanel(QFrame):
         """)
         
         self.knowledge_store = KnowledgeStore()
+        self.current_category = "全部"
         
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 20, 16, 20)
@@ -268,7 +270,7 @@ class KnowledgeTreePanel(QFrame):
         
         # 全部
         total = len(self.knowledge_store.items)
-        self.list_widget.addItem(f"📋 全部知识 ({total})")
+        self._add_category(f"📋 全部知识 ({total})", "全部")
         
         # 分类统计
         categories = {}
@@ -290,22 +292,23 @@ class KnowledgeTreePanel(QFrame):
         
         for cat, count in sorted(categories.items()):
             icon = cat_icons.get(cat, "📁")
-            self.list_widget.addItem(f"{icon} {cat} ({count})")
+            self._add_category(f"{icon} {cat} ({count})", cat)
     
-    def refresh(self):
+    def _add_category(self, text: str, category: str):
+        item = QListWidgetItem(text)
+        item.setData(Qt.UserRole, category)
+        self.list_widget.addItem(item)
+        if category == self.current_category:
+            self.list_widget.setCurrentItem(item)
+    
+    def refresh(self, category: str):
+        """重新统计数量，并选中指定分类"""
+        self.current_category = category
         self._load_data()
     
     def _on_item_clicked(self, item):
-        text = item.text()
-        if "全部知识" in text:
-            self.category_selected.emit("全部")
-        else:
-            parts = text.split(" ")
-            if len(parts) >= 2:
-                cat = " ".join(parts[1:-1])
-                if cat.endswith(")"):
-                    cat = cat.rsplit(" ", 1)[0]
-                self.category_selected.emit(cat)
+        self.current_category = item.data(Qt.UserRole)
+        self.category_selected.emit(self.current_category)
 
 
 class DocumentListPanel(QFrame):
@@ -336,14 +339,14 @@ class DocumentListPanel(QFrame):
         self.search.setPlaceholderText("搜索知识...")
         self.search.setMinimumWidth(110)
         self.search.setMaximumWidth(200)
-        self.search.textChanged.connect(self._on_search)
+        self.search.textChanged.connect(self.refresh)
         top.addWidget(self.search)
         
         # 搜索模式选择
         self.search_mode = ComboBox()
         self.search_mode.addItems(["包含", "精确", "模糊", "前缀"])
         self.search_mode.setFixedWidth(80)
-        self.search_mode.currentTextChanged.connect(lambda: self._on_search(self.search.text()))
+        self.search_mode.currentTextChanged.connect(self.refresh)
         top.addWidget(self.search_mode)
         
         self.add_btn = PrimaryPushButton(FluentIcon.ADD, "添加知识")
@@ -368,39 +371,38 @@ class DocumentListPanel(QFrame):
         
         layout.addWidget(self.table, 1)
         
-        self._load_all()
+        self.empty_label = BodyLabel()
+        self.empty_label.setAlignment(Qt.AlignCenter)
+        self.empty_label.setStyleSheet("color: gray;")
+        layout.addWidget(self.empty_label, 1)
+        
+        self.refresh()
     
     def resizeEvent(self, event):
         """窗口较窄时隐藏关键词列，把宽度留给问题"""
         super().resizeEvent(event)
         self.table.setColumnHidden(3, self.width() < 660)
     
-    def _load_all(self):
-        self.current_category = "全部"
-        self.current_items = self.knowledge_store.get_all_items()
-        self._refresh_table()
-    
-    def load_by_category(self, category: str):
-        # 不修改标题，避免UI重叠
+    def set_category(self, category: str):
+        """切换分类，与搜索框的内容同时生效"""
         self.current_category = category
-        if category == "全部":
-            self.current_items = self.knowledge_store.get_all_items()
-        else:
-            self.current_items = [i for i in self.knowledge_store.items if i.category == category]
-        self._refresh_table()
+        self.refresh()
+    
+    def show_all(self):
+        """清除分类和搜索，显示全部"""
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        self.set_category("全部")
     
     def refresh(self):
-        """重新读取数据，保留当前的搜索或分类"""
-        if self.search.text():
-            self._on_search(self.search.text())
-        else:
-            self.load_by_category(self.current_category)
-    
-    def _on_search(self, text: str):
-        if not text:
-            self._load_all()
-        else:
-            # 获取搜索模式
+        """按当前的分类和搜索内容重新筛选"""
+        items = self.knowledge_store.get_all_items()
+        if self.current_category != "全部":
+            items = [item for item in items if item.category == self.current_category]
+        
+        text = self.search.text().strip()
+        if text:
             mode_map = {
                 "包含": SearchMode.CONTAINS,
                 "精确": SearchMode.EXACT,
@@ -408,15 +410,15 @@ class DocumentListPanel(QFrame):
                 "前缀": SearchMode.PREFIX
             }
             mode = mode_map.get(self.search_mode.currentText(), SearchMode.CONTAINS)
-            
-            # 使用高级搜索
-            searcher = AdvancedSearch(
-                self.knowledge_store.items,
-                search_fields=["question", "answer", "keywords"]
-            )
-            results = searcher.search(text, mode=mode)
-            self.current_items = [r.item for r in results]
+            searcher = AdvancedSearch(items, search_fields=["question", "answer", "keywords"])
+            items = [r.item for r in searcher.search(text, mode=mode)]
+        
+        self.current_items = items
         self._refresh_table()
+        
+        self.table.setVisible(bool(items))
+        self.empty_label.setVisible(not items)
+        self.empty_label.setText("没有符合条件的知识" if text else "还没有知识，点击右上角添加")
     
     def _refresh_table(self):
         self.table.setRowCount(len(self.current_items))
@@ -450,29 +452,9 @@ class DocumentListPanel(QFrame):
                         keywords=data["keywords"],
                         category=data["category"]
                     )
-                    self._load_all()
+                    self.show_all()
                     self.item_added.emit()
-                    index_error = getattr(self.knowledge_store, "last_vector_index_error", None)
-                    if isinstance(index_error, dict) and index_error.get("type") == "dimension_mismatch":
-                        InfoBar.success(
-                            title="添加成功",
-                            content="知识已添加到知识库（向量索引未更新）",
-                            parent=self,
-                            position=InfoBarPosition.TOP
-                        )
-                        InfoBar.warning(
-                            title="需要重建索引",
-                            content="检测到Embedding维度变化，请点击“重建向量索引”以恢复向量检索效果",
-                            parent=self,
-                            position=InfoBarPosition.TOP
-                        )
-                        return
-                    InfoBar.success(
-                        title="添加成功",
-                        content="知识已添加到知识库",
-                        parent=self,
-                        position=InfoBarPosition.TOP
-                    )
+                    show_saved(self.window(), "知识已添加到知识库", self.knowledge_store.last_index_warning)
         except Exception as e:
             print(f"添加知识出错: {e}")
             InfoBar.error(
@@ -492,7 +474,6 @@ class DocumentListPanel(QFrame):
             except RuntimeError as e:
                 InfoBar.error(title="删除失败", content=str(e), parent=self, position=InfoBarPosition.TOP)
                 return
-            self._load_all()
             self.item_deleted.emit(item.id)
             InfoBar.success(
                 title="删除成功",
@@ -563,6 +544,12 @@ class DocumentDetailPanel(QFrame):
         
         size_row = QHBoxLayout()
         size_row.addWidget(BodyLabel("Chunk大小:"))
+        # 连续点击时等停下来再保存一次
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(600)
+        self._save_timer.timeout.connect(self._save_config)
+        
         self.chunk_size = SpinBox()
         self.chunk_size.setRange(100, 2000)
         self.chunk_size.setValue(self.config.get("chunk_size", 500))
@@ -575,14 +562,14 @@ class DocumentDetailPanel(QFrame):
         self.overlap = SpinBox()
         self.overlap.setRange(0, self._max_overlap())
         self.overlap.setValue(self.config.get("chunk_overlap", 50))
-        self.overlap.valueChanged.connect(self._save_config)
+        self.overlap.valueChanged.connect(lambda: self._save_timer.start())
         overlap_row.addWidget(self.overlap)
         config_layout.addLayout(overlap_row)
         
         model_row = QHBoxLayout()
         model_row.addWidget(BodyLabel("Embedding:"))
         self.model_combo = ComboBox()
-        self.model_combo.addItems(["bge-large-zh", "m3e-base", "text-embedding-ada-002"])
+        self.model_combo.addItems(["bge-large-zh", "bge-m3"])
         # 设置当前选中的模型
         current_model = self.config.get("embedding_model", "bge-large-zh")
         index = self.model_combo.findText(current_model)
@@ -600,6 +587,7 @@ class DocumentDetailPanel(QFrame):
         # 索引状态
         self.index_status = BodyLabel("📊 索引状态: 未知")
         self.index_status.setStyleSheet("color: gray; font-size: 11px;")
+        self.index_status.setWordWrap(True)
         config_layout.addWidget(self.index_status)
         
         layout.addWidget(config_card)
@@ -638,27 +626,7 @@ class DocumentDetailPanel(QFrame):
                 if updated:
                     self.load_item(updated)
                 self.item_updated.emit()
-                index_error = getattr(self.knowledge_store, "last_vector_index_error", None)
-                if isinstance(index_error, dict) and index_error.get("type") == "dimension_mismatch":
-                    InfoBar.success(
-                        title="更新成功",
-                        content="知识已更新（向量索引未更新）",
-                        parent=self,
-                        position=InfoBarPosition.TOP
-                    )
-                    InfoBar.warning(
-                        title="需要重建索引",
-                        content="检测到Embedding维度变化，请点击“重建向量索引”以恢复向量检索效果",
-                        parent=self,
-                        position=InfoBarPosition.TOP
-                    )
-                    return
-                InfoBar.success(
-                    title="更新成功",
-                    content="知识已更新，向量索引已同步",
-                    parent=self,
-                    position=InfoBarPosition.TOP
-                )
+                show_saved(self.window(), "知识已更新", self.knowledge_store.last_index_warning)
         except Exception as e:
             print(f"编辑知识出错: {e}")
             InfoBar.error(
@@ -677,13 +645,25 @@ class DocumentDetailPanel(QFrame):
         self.overlap.blockSignals(True)
         self.overlap.setMaximum(self._max_overlap())
         self.overlap.blockSignals(False)
-        self._save_config()
+        self._save_timer.start()
     
     def _save_config(self):
         """保存配置"""
-        self.config.set("chunk_size", self.chunk_size.value())
-        self.config.set("chunk_overlap", self.overlap.value())
-        self.config.set("embedding_model", self.model_combo.currentText())
+        self._save_timer.stop()
+        saved = self.config.update({
+            "chunk_size": self.chunk_size.value(),
+            "chunk_overlap": self.overlap.value(),
+            "embedding_model": self.model_combo.currentText()
+        })
+        self._update_index_status()
+        if not saved:
+            InfoBar.error(
+                title="保存失败",
+                content="修改只在本次运行有效，请检查 data 目录是否可写",
+                parent=self,
+                position=InfoBarPosition.TOP
+            )
+            return
         InfoBar.success(
             title="配置已保存",
             content="RAG配置已更新",
@@ -691,6 +671,12 @@ class DocumentDetailPanel(QFrame):
             position=InfoBarPosition.TOP,
             duration=1500
         )
+
+    def hideEvent(self, event):
+        """离开页面时立即保存还没写入的修改"""
+        super().hideEvent(event)
+        if self._save_timer.isActive():
+            self._save_config()
 
     def _on_model_changed(self, model: str):
         old_model = self.config.get("embedding_model", "bge-large-zh")
@@ -799,10 +785,9 @@ class DocumentDetailPanel(QFrame):
             vs = VectorStore()
             count = vs.count
             dim = getattr(vs, "dimension", None)
-            built_model = getattr(vs, "embedding_model", None)
-            current_model = self.config.get("embedding_model", "bge-large-zh")
-            if count > 0 and built_model and built_model != current_model:
-                self.index_status.setText(f"⚠️ 需要重建索引: {built_model} → {current_model}")
+            reason = vs.get_rebuild_reason()
+            if reason:
+                self.index_status.setText(f"⚠️ {reason}，请重建索引")
             else:
                 if dim:
                     self.index_status.setText(f"📊 索引状态: {count} 条向量（维度 {dim}）")
@@ -868,6 +853,23 @@ class DocumentDetailPanel(QFrame):
         self.keywords_label.setText(f"🏷️ 关键词：{', '.join(item.keywords)}")
         self.question_label.setText(item.question)
         self.answer_label.setText(item.answer)
+    
+    def refresh(self):
+        """显示当前条目的最新内容，条目已删除时清空"""
+        if self.current_item is None:
+            return
+        item = self.knowledge_store.get_item_by_id(self.current_item.id)
+        if item:
+            self.load_item(item)
+            return
+        self.current_item = None
+        self.edit_btn.setEnabled(False)
+        self.title.setText("📄 知识详情")
+        self.id_label.setText("🆔 ID：-")
+        self.cat_label.setText("📁 分类：-")
+        self.keywords_label.setText("🏷️ 关键词：-")
+        self.question_label.setText("-")
+        self.answer_label.setText("-")
 
 
 class PublishToolbar(QFrame):
@@ -938,7 +940,7 @@ class KnowledgeInterface(QWidget):
         layout.addWidget(self.toolbar)
     
     def _on_category_selected(self, category: str):
-        self.doc_list_panel.load_by_category(category)
+        self.doc_list_panel.set_category(category)
     
     def _on_item_selected(self, item: KnowledgeItem):
         self.detail_panel.load_item(item)
@@ -946,8 +948,9 @@ class KnowledgeInterface(QWidget):
     def _on_item_changed(self, *args):
         """知识变更后刷新"""
         self.toolbar.refresh_stats()
-        self.tree_panel.refresh()
         self.doc_list_panel.refresh()
+        self.tree_panel.refresh(self.doc_list_panel.current_category)
+        self.detail_panel.refresh()
     
     def showEvent(self, event):
         """切换到本页时刷新，商品同步等操作可能已改过知识库"""

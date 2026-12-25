@@ -10,7 +10,9 @@
 """
 
 import os
+import re
 import sys
+import time
 import logging
 from logging.handlers import RotatingFileHandler
 from datetime import datetime
@@ -140,7 +142,7 @@ class LogManager:
         """获取所有日志文件"""
         files = []
         for filename in os.listdir(self._log_dir):
-            if filename.endswith('.log'):
+            if re.search(r'\.log(\.\d+)?$', filename):
                 filepath = os.path.join(self._log_dir, filename)
                 stat = os.stat(filepath)
                 files.append({
@@ -165,7 +167,7 @@ class LogManager:
             return f"读取日志失败: {e}"
     
     def clear_logs(self, keep_days: int = 7) -> int:
-        """清理旧日志文件
+        """清理本程序轮转出来的旧日志（app.log.1、error.log.2 等），不动正在写入的和其他文件
         
         Args:
             keep_days: 保留最近N天的日志
@@ -173,20 +175,19 @@ class LogManager:
         Returns:
             删除的文件数量
         """
-        import time
-        
         deleted = 0
         cutoff = time.time() - (keep_days * 24 * 60 * 60)
         
         for filename in os.listdir(self._log_dir):
+            if not re.fullmatch(r'(app|error)\.log\.\d+', filename):
+                continue
             filepath = os.path.join(self._log_dir, filename)
-            if os.path.isfile(filepath):
+            try:
                 if os.path.getmtime(filepath) < cutoff:
-                    try:
-                        os.remove(filepath)
-                        deleted += 1
-                    except:
-                        pass
+                    os.remove(filepath)
+                    deleted += 1
+            except OSError:
+                logging.warning("删除旧日志失败: %s", filename)
         
         return deleted
     

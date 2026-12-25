@@ -19,8 +19,9 @@ from qfluentwidgets import (
 )
 
 from core.shared_data import KnowledgeStore
-from core.conversation import ConversationManager, Conversation
+from core.conversation import ConversationManager, Conversation, split_human_reply
 from ui.elided_label import ElidedLabel
+from ui.notice import show_saved
 from ui.markdown_renderer import set_markdown
 
 # 平均置信度低于此值的会话归为"低置信度"，与 RAG 追溯面板的分级一致
@@ -400,8 +401,9 @@ class ConversationPanel(QFrame):
                 label_color = "#1890ff"
             else:
                 card.setStyleSheet("CardWidget { background-color: #f6ffed; border-radius: 8px; }")
-                label_text = "🤖 AI客服"
-                label_color = "#52c41a"
+                is_human, content = split_human_reply(content)
+                label_text = "👨‍💼 人工客服" if is_human else "🤖 AI客服"
+                label_color = "#722ed1" if is_human else "#52c41a"
             
             card_layout = QVBoxLayout(card)
             card_layout.setContentsMargins(12, 10, 12, 10)
@@ -454,11 +456,7 @@ class ConversationPanel(QFrame):
     
     def _transfer_to_human(self):
         """转人工客服 - 实际转接功能"""
-        def transfer(conv):
-            conv.transfer_to_human()
-            conv.add_message("assistant", "📞 该对话已转接至人工客服，请稍候...")
-        
-        if self._update_current(transfer):
+        if self._update_current(lambda conv: conv.transfer_to_human()):
             InfoBar.success(
                 title="转接成功",
                 content="已转接人工客服",
@@ -602,11 +600,8 @@ class RAGTracePanel(QFrame):
             )
             
             # ② Retriever
-            from core.config import Config
-            config = Config()
-            top_k = config.get("retrieval_top_k", 5)
-            threshold = config.get("similarity_threshold", 0.4)
-            
+            top_k = trace_data.get("top_k", "未记录")
+            threshold = trace_data.get("threshold", "未记录")
             retriever_text = f"TopK: {top_k}  相似度阈值: {threshold}\n检索方式: {trace_data.get('search_method', '')}\n\n"
             
             retrieved_items = trace_data.get("retrieved_items") or []
@@ -645,9 +640,12 @@ class RAGTracePanel(QFrame):
             
             # ⑤ 最终提示词（可折叠，默认关闭）
             final_prompt = str(trace_data.get("final_prompt", "") or "")
+            llm_error = trace_data.get("llm_error")
+            if llm_error:
+                self._add_section("⚠️ 模型没有生成回复", str(llm_error))
             if final_prompt:
                 self._add_collapsible_section(
-                    "⑤ Final Prompt（发送给LLM）", 
+                    "⑤ Final Prompt（未得到回复）" if llm_error else "⑤ Final Prompt（发送给LLM）", 
                     final_prompt,
                     collapsed=True
                 )
@@ -836,27 +834,7 @@ class RAGTracePanel(QFrame):
                         position=InfoBarPosition.TOP
                     )
                     return
-                index_error = getattr(self.knowledge_store, "last_vector_index_error", None)
-                if isinstance(index_error, dict) and index_error.get("type") == "dimension_mismatch":
-                    InfoBar.success(
-                        title="编辑成功",
-                        content="知识条目已更新（向量索引未更新）",
-                        parent=self,
-                        position=InfoBarPosition.TOP
-                    )
-                    InfoBar.warning(
-                        title="需要重建索引",
-                        content="检测到Embedding维度变化，请在知识库页面点击“重建向量索引”",
-                        parent=self,
-                        position=InfoBarPosition.TOP
-                    )
-                else:
-                    InfoBar.success(
-                        title="编辑成功",
-                        content=f"知识条目已更新",
-                        parent=self,
-                        position=InfoBarPosition.TOP
-                    )
+                show_saved(self.window(), "知识条目已更新", self.knowledge_store.last_index_warning)
                 
                 # 刷新当前追溯显示
                 if self.current_messages and self.msg_selector.currentIndex() >= 0:

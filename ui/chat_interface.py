@@ -4,20 +4,20 @@
 """
 
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QFrame,
+    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFrame,
     QScrollArea, QLabel, QStackedWidget, QSizePolicy, QApplication
 )
 from PySide6.QtCore import Qt, Signal, QTimer, QThread, QObject, QSize
-from PySide6.QtGui import QFontMetrics, QDesktopServices
+from PySide6.QtGui import QFontMetrics
 
 from qfluentwidgets import (
-    PushButton, PrimaryPushButton, TransparentPushButton, TextEdit, LineEdit,
+    PushButton, PrimaryPushButton, TransparentPushButton, LineEdit,
     CardWidget, BodyLabel, TitleLabel,
     SubtitleLabel, FluentIcon, TransparentToolButton,
-    InfoBar, InfoBarPosition
+    InfoBar, InfoBarPosition, MessageBox
 )
 
-from core.conversation import ConversationManager, Conversation
+from core.conversation import ConversationManager, Conversation, split_human_reply
 from core.api_client import APIClient
 from core.shared_data import KnowledgeStore
 from core.statistics import StatisticsManager
@@ -97,17 +97,35 @@ class ChatWorker(QObject):
             if self._is_cancelled:
                 return
 
-            response = APIClient().send_messages(
-                messages,
-                history_len=len(trimmed_history),
-                context_len=len(truncate_text(context, max_context_chars)) if context else 0,
-            )
+            client = APIClient()
+            if client.is_configured():
+                response, error = client.chat(
+                    messages,
+                    history_len=len(trimmed_history),
+                    context_len=len(truncate_text(context, max_context_chars)) if context else 0,
+                )
+            else:
+                response = self._answer_from_knowledge(search_result)
+                error = "未配置 API 密钥"
+            rag_trace["llm_error"] = error
             
             if not self._is_cancelled:
                 self.finished.emit(self._conv_id, response, confidence, rag_trace)
         except Exception as e:
             if not self._is_cancelled:
                 self.failed.emit(str(e))
+
+
+    @staticmethod
+    def _answer_from_knowledge(search_result) -> str:
+        """没有配置模型时，直接用知识库里最匹配的答案回复"""
+        if search_result and search_result.retrieved_items:
+            item, _ = search_result.retrieved_items[0]
+            return f"{item.answer}\n\n（演示模式：未配置 API 密钥，以上内容直接取自知识库）"
+        return (
+            "抱歉，知识库里没有找到相关内容。您可以换个说法，或点击左侧的“转人工客服”。"
+            "\n\n（演示模式：未配置 API 密钥）"
+        )
 
 
 class ConversationListItem(CardWidget):
@@ -343,9 +361,6 @@ class Sidebar(QFrame):
         self.conversation_selected.emit(conv_id)
     
     def _on_delete(self, conv_id: str):
-        if conv_id in self.conv_items:
-            self.conv_items[conv_id].deleteLater()
-            del self.conv_items[conv_id]
         self.conversation_deleted.emit(conv_id)
     
     def _select(self, conv_id: str):
@@ -406,7 +421,8 @@ class MessageBubble(QFrame):
             """)
             
             # 根据消息内容判断是人工客服还是AI
-            if "[人工客服]" in content:
+            is_human, text = split_human_reply(content)
+            if is_human:
                 ai_label = BodyLabel("👨‍💼 人工客服")
                 ai_label.setStyleSheet("color: #722ed1; font-weight: bold; font-size: 13px; border: none; background: transparent;")
             else:
@@ -426,7 +442,7 @@ class MessageBubble(QFrame):
                 }
             """)
             
-            set_markdown(content_label, content)
+            set_markdown(content_label, text)
             
             layout.addWidget(content_label)
 
@@ -453,32 +469,37 @@ class WelcomeWidget(QWidget):
         greeting.setStyleSheet("font-size: 28px;")
         layout.addWidget(greeting)
         
-        questions_widget = QWidget()
-        q_layout = QVBoxLayout(questions_widget)
-        q_layout.setSpacing(12)
-        
-        questions = self.api.get_recommended_questions()
-        
-        row = None
-        for i, q in enumerate(questions):
-            if i % 4 == 0:
-                if row:
-                    row.addStretch()
-                    q_layout.addLayout(row)
-                row = QHBoxLayout()
-                row.setSpacing(10)
-                row.addStretch()
-            
+        self._grid = QGridLayout()
+        self._grid.setHorizontalSpacing(10)
+        self._grid.setVerticalSpacing(12)
+        self._question_buttons = []
+        for q in self.api.get_recommended_questions():
             btn = PushButton(q)
             btn.clicked.connect(lambda checked, text=q: self.question_clicked.emit(text))
-            row.addWidget(btn)
+            self._question_buttons.append(btn)
+        self._columns = 0
+        self._arrange_questions(2)
         
-        if row:
-            row.addStretch()
-            q_layout.addLayout(row)
-        
-        layout.addWidget(questions_widget)
+        grid_row = QHBoxLayout()
+        grid_row.addStretch()
+        grid_row.addLayout(self._grid)
+        grid_row.addStretch()
+        layout.addLayout(grid_row)
         layout.addStretch(3)
+    
+    def _arrange_questions(self, columns: int):
+        if columns == self._columns:
+            return
+        self._columns = columns
+        for i, btn in enumerate(self._question_buttons):
+            self._grid.addWidget(btn, i // columns, i % columns)
+    
+    def resizeEvent(self, event):
+        """窗口较窄时每行放两个问题，避免文字被截断"""
+        super().resizeEvent(event)
+        widest = max(btn.sizeHint().width() for btn in self._question_buttons)
+        available = self.width() - 80  # 左右边距
+        self._arrange_questions(4 if available >= 4 * widest + 30 else 2)
 
 
 class ChatArea(QWidget):
@@ -489,6 +510,7 @@ class ChatArea(QWidget):
     
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._thinking_row: QWidget | None = None
         self._init_ui()
     
     def _init_ui(self):
@@ -561,6 +583,7 @@ class ChatArea(QWidget):
         self.stack.setCurrentIndex(1)
     
     def _clear_messages(self):
+        self._thinking_row = None
         while self.msg_layout.count() > 1:
             item = self.msg_layout.takeAt(0)
             if item.widget():
@@ -593,6 +616,18 @@ class ChatArea(QWidget):
         self.msg_layout.addStretch()
         
         QTimer.singleShot(50, self._scroll_bottom)
+    
+    def set_thinking(self, visible: bool):
+        """显示或移除末尾的“正在思考”气泡"""
+        if visible == (self._thinking_row is not None):
+            return
+        if visible:
+            self.add_message("assistant", "正在思考，请稍候…")
+            self._thinking_row = self.msg_layout.itemAt(self.msg_layout.count() - 2).widget()
+        else:
+            self.msg_layout.removeWidget(self._thinking_row)
+            self._thinking_row.deleteLater()
+            self._thinking_row = None
     
     def load_conversation(self, conv: Conversation):
         self._clear_messages()
@@ -629,6 +664,7 @@ class ChatInterface(QWidget):
         self._sending = False
         self._chat_thread: QThread | None = None
         self._chat_worker: ChatWorker | None = None
+        self._sending_conv_id: str | None = None  # 正在等待回复的对话
 
         self._displayed_conv: Conversation | None = None  # 界面当前显示的内容
         self._refresh_timer = QTimer(self)
@@ -668,7 +704,14 @@ class ChatInterface(QWidget):
         InfoBar.error(title=title, content=message, parent=self, position=InfoBarPosition.TOP)
     
     def _sync_messages(self):
-        """让消息区与当前对话一致，只追加新消息"""
+        """让消息区与当前对话一致，并在等待回复的对话里显示“正在思考”"""
+        self.chat_area.set_thinking(False)
+        self._sync_bubbles()
+        conv = self.conv_manager.current_conversation
+        self.chat_area.set_thinking(self._sending and conv is not None and conv.id == self._sending_conv_id)
+    
+    def _sync_bubbles(self):
+        """只追加新消息"""
         conv = self.conv_manager.current_conversation
         shown = self._displayed_conv
         self._displayed_conv = conv
@@ -703,11 +746,14 @@ class ChatInterface(QWidget):
         self._sync_messages()
     
     def _delete_conv(self, conv_id: str):
+        box = MessageBox("删除对话", "确定要删除这个对话吗？删除后无法恢复。", self.window())
+        if not box.exec():
+            return
         try:
             self.conv_manager.delete_conversation(conv_id)
         except OSError as e:
             self._show_error("删除失败", str(e))
-            self._load_conversations()
+        self._load_conversations()
         self._sync_messages()
     
     def _transfer_to_human(self):
@@ -734,11 +780,8 @@ class ChatInterface(QWidget):
         transferred = []
         
         def transfer(latest):
-            if latest.in_human_service:
-                return
-            latest.transfer_to_human()
-            latest.add_message("assistant", "📞 您的对话已转接至人工客服，请稍候...")
-            transferred.append(True)
+            if latest.transfer_to_human():
+                transferred.append(True)
         
         try:
             conv = self.conv_manager.update_conversation(conv.id, transfer)
@@ -799,7 +842,9 @@ class ChatInterface(QWidget):
         for msg in conv.messages[:-1]:
             history.append({"role": msg.role, "content": msg.content})
 
+        self._sending_conv_id = conv_id
         self._set_sending(True)
+        self._sync_messages()
 
         self._chat_thread = QThread()
         self._chat_worker = ChatWorker(conv_id, text, history)
@@ -827,6 +872,7 @@ class ChatInterface(QWidget):
             if conv.status != Conversation.STATUS_HUMAN_HANDLING:
                 conv.add_message("assistant", response, confidence=confidence, rag_trace=rag_trace)
         
+        self._sending_conv_id = None
         try:
             self.conv_manager.update_conversation(conv_id, add_reply)
         except RuntimeError as e:
@@ -835,6 +881,8 @@ class ChatInterface(QWidget):
         self._load_conversations()
 
     def _on_ai_failed(self, message: str):
+        self._sending_conv_id = None
+        self._sync_messages()
         InfoBar.error(
             title="发送失败",
             content=message,

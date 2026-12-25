@@ -15,7 +15,9 @@ from qfluentwidgets import (
     FluentIcon, InfoBar, InfoBarPosition, ComboBox
 )
 
-from core.conversation import ConversationManager, Conversation
+from core.conversation import (
+    ConversationManager, Conversation, HUMAN_REPLY_PREFIX, split_human_reply
+)
 from ui.elided_label import ElidedLabel
 from ui.markdown_renderer import set_markdown
 
@@ -59,7 +61,7 @@ class PendingQueueItem(CardWidget):
             layout.addWidget(self.preview_label)
         
         # 等待时间
-        self.time_label = BodyLabel(f"转入时间: {conversation.updated_at}")
+        self.time_label = BodyLabel(f"最近更新: {conversation.updated_at}")
         self.time_label.setStyleSheet("color: #999; font-size: 11px;")
         layout.addWidget(self.time_label)
     
@@ -352,11 +354,12 @@ class HumanChatPanel(QFrame):
                     border-radius: 12px;
                 }
             """)
-            header = BodyLabel("👨‍💼 人工客服" if "[人工客服]" in content else "🤖 AI助手")
+            is_human, text = split_human_reply(content)
+            header = BodyLabel("👨‍💼 人工客服" if is_human else "🤖 AI助手")
             header.setStyleSheet("font-weight: bold; color: #1890ff;")
             layout.addWidget(header)
             label = BodyLabel()
-            set_markdown(label, content)
+            set_markdown(label, text)
         
         layout.addWidget(label)
         return bubble
@@ -424,7 +427,7 @@ class HumanChatPanel(QFrame):
         # 使用 assistant 角色以便显示在用户对话页面
         if self._update_current(
             Conversation.STATUS_HUMAN_HANDLING,
-            lambda conv: conv.add_message("assistant", f"[人工客服] {text}")
+            lambda conv: conv.add_message("assistant", HUMAN_REPLY_PREFIX + text)
         ):
             self.input_edit.clear()
     

@@ -5,7 +5,7 @@
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFrame,
-    QScrollArea, QTableWidgetItem, QHeaderView, 
+    QScrollArea, QListWidgetItem, QTableWidgetItem, QHeaderView, 
     QAbstractItemView, QDialog, QFormLayout, QApplication
 )
 from PySide6.QtCore import Qt, Signal, QSize, QObject, QThread
@@ -18,10 +18,11 @@ from qfluentwidgets import (
     MessageBox, InfoBar, InfoBarPosition, DoubleSpinBox
 )
 
-from core.shared_data import ProductStore, ProductItem
+from core.shared_data import KnowledgeStore, ProductStore, ProductItem
 from core.validators import ProductValidator, Validators
 from core.search import AdvancedSearch, SearchMode
 from core.ui_utils import ProgressThrottler, track_thread
+from ui.notice import show_saved
 
 
 class ProductSyncWorker(QObject):
@@ -331,6 +332,7 @@ class ProductCategoryPanel(QFrame):
         """)
         
         self.product_store = ProductStore()
+        self.current_category = "全部"
         
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 20, 16, 20)
@@ -376,7 +378,7 @@ class ProductCategoryPanel(QFrame):
         
         # 全部
         total = len(self.product_store.products)
-        self.list_widget.addItem(f"📋 全部商品 ({total})")
+        self._add_category(f"📋 全部商品 ({total})", "全部")
         
         # 分类统计
         categories = {}
@@ -393,22 +395,23 @@ class ProductCategoryPanel(QFrame):
         
         for cat, count in sorted(categories.items()):
             icon = cat_icons.get(cat, "📁")
-            self.list_widget.addItem(f"{icon} {cat} ({count})")
+            self._add_category(f"{icon} {cat} ({count})", cat)
     
-    def refresh(self):
+    def _add_category(self, text: str, category: str):
+        item = QListWidgetItem(text)
+        item.setData(Qt.UserRole, category)
+        self.list_widget.addItem(item)
+        if category == self.current_category:
+            self.list_widget.setCurrentItem(item)
+    
+    def refresh(self, category: str):
+        """重新统计数量，并选中指定分类"""
+        self.current_category = category
         self._load_data()
     
     def _on_item_clicked(self, item):
-        text = item.text()
-        if "全部商品" in text:
-            self.category_selected.emit("全部")
-        else:
-            parts = text.split(" ")
-            if len(parts) >= 2:
-                cat = " ".join(parts[1:-1])
-                if cat.endswith(")"):
-                    cat = cat.rsplit(" ", 1)[0]
-                self.category_selected.emit(cat)
+        self.current_category = item.data(Qt.UserRole)
+        self.category_selected.emit(self.current_category)
 
 
 class ProductListPanel(QFrame):
@@ -422,7 +425,8 @@ class ProductListPanel(QFrame):
         super().__init__(parent)
         
         self.product_store = ProductStore()
-        self.current_products = []
+        self.current_items = []
+        self.current_category = "全部"
         
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -438,14 +442,14 @@ class ProductListPanel(QFrame):
         self.search.setPlaceholderText("搜索商品...")
         self.search.setMinimumWidth(110)
         self.search.setMaximumWidth(200)
-        self.search.textChanged.connect(self._on_search)
+        self.search.textChanged.connect(self.refresh)
         top.addWidget(self.search)
         
         # 搜索模式选择
         self.search_mode = ComboBox()
         self.search_mode.addItems(["包含", "精确", "模糊", "前缀"])
         self.search_mode.setFixedWidth(80)
-        self.search_mode.currentTextChanged.connect(lambda: self._on_search(self.search.text()))
+        self.search_mode.currentTextChanged.connect(self.refresh)
         top.addWidget(self.search_mode)
         
         self.add_btn = PrimaryPushButton(FluentIcon.ADD, "添加商品")
@@ -471,30 +475,38 @@ class ProductListPanel(QFrame):
         
         layout.addWidget(self.table, 1)
         
-        self._load_all()
+        self.empty_label = BodyLabel()
+        self.empty_label.setAlignment(Qt.AlignCenter)
+        self.empty_label.setStyleSheet("color: gray;")
+        layout.addWidget(self.empty_label, 1)
+        
+        self.refresh()
     
     def resizeEvent(self, event):
         """窗口较窄时隐藏分类列（左侧已有分类），把宽度留给商品名称"""
         super().resizeEvent(event)
         self.table.setColumnHidden(4, self.width() < 660)
     
-    def _load_all(self):
-        self.current_products = self.product_store.get_all_products()
-        self._refresh_table()
+    def set_category(self, category: str):
+        """切换分类，与搜索框的内容同时生效"""
+        self.current_category = category
+        self.refresh()
     
-    def load_by_category(self, category: str):
-        # 不修改标题，避免UI重叠
-        if category == "全部":
-            self.current_products = self.product_store.get_all_products()
-        else:
-            self.current_products = [p for p in self.product_store.products if p.category == category]
-        self._refresh_table()
+    def show_all(self):
+        """清除分类和搜索，显示全部"""
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        self.set_category("全部")
     
-    def _on_search(self, text: str):
-        if not text:
-            self._load_all()
-        else:
-            # 获取搜索模式
+    def refresh(self):
+        """按当前的分类和搜索内容重新筛选"""
+        items = self.product_store.get_all_products()
+        if self.current_category != "全部":
+            items = [item for item in items if item.category == self.current_category]
+        
+        text = self.search.text().strip()
+        if text:
             mode_map = {
                 "包含": SearchMode.CONTAINS,
                 "精确": SearchMode.EXACT,
@@ -502,20 +514,20 @@ class ProductListPanel(QFrame):
                 "前缀": SearchMode.PREFIX
             }
             mode = mode_map.get(self.search_mode.currentText(), SearchMode.CONTAINS)
-            
-            # 使用高级搜索
-            searcher = AdvancedSearch(
-                self.product_store.products,
-                search_fields=["name", "description", "keywords"]
-            )
-            results = searcher.search(text, mode=mode)
-            self.current_products = [r.item for r in results]
+            searcher = AdvancedSearch(items, search_fields=["name", "description", "keywords"])
+            items = [r.item for r in searcher.search(text, mode=mode)]
+        
+        self.current_items = items
         self._refresh_table()
+        
+        self.table.setVisible(bool(items))
+        self.empty_label.setVisible(not items)
+        self.empty_label.setText("没有符合条件的商品" if text else "还没有商品，点击右上角添加")
     
     def _refresh_table(self):
-        self.table.setRowCount(len(self.current_products))
+        self.table.setRowCount(len(self.current_items))
         
-        for i, product in enumerate(self.current_products):
+        for i, product in enumerate(self.current_items):
             self.table.setItem(i, 0, QTableWidgetItem(product.id))
             name_text = product.name[:25] + "..." if len(product.name) > 25 else product.name
             self.table.setItem(i, 1, QTableWidgetItem(name_text))
@@ -526,11 +538,11 @@ class ProductListPanel(QFrame):
             self.table.setItem(i, 5, QTableWidgetItem("🗑️ 删除"))
     
     def _on_row_clicked(self, row: int, column: int):
-        if 0 <= row < len(self.current_products):
+        if 0 <= row < len(self.current_items):
             if column == 5:
                 self._delete_product(row)
             else:
-                self.product_selected.emit(self.current_products[row])
+                self.product_selected.emit(self.current_items[row])
     
     def _add_product(self):
         """添加商品"""
@@ -548,34 +560,9 @@ class ProductListPanel(QFrame):
                     stock=data["stock"],
                     keywords=data["keywords"]
                 )
-                self._load_all()
+                self.show_all()
                 self.product_added.emit()
-                try:
-                    from core.shared_data import KnowledgeStore
-                    index_error = getattr(KnowledgeStore(), "last_vector_index_error", None)
-                except Exception:
-                    index_error = None
-
-                if isinstance(index_error, dict) and index_error.get("type") == "dimension_mismatch":
-                    InfoBar.success(
-                        title="添加成功",
-                        content="商品已添加（向量索引未更新）",
-                        parent=self,
-                        position=InfoBarPosition.TOP
-                    )
-                    InfoBar.warning(
-                        title="需要重建索引",
-                        content="检测到Embedding维度变化，请在知识库页面点击“重建向量索引”",
-                        parent=self,
-                        position=InfoBarPosition.TOP
-                    )
-                else:
-                    InfoBar.success(
-                        title="添加成功",
-                        content="商品已添加，相关知识已同步到知识库",
-                        parent=self,
-                        position=InfoBarPosition.TOP
-                    )
+                show_saved(self.window(), "商品已添加，相关知识已同步", KnowledgeStore().last_index_warning)
         except Exception as e:
             print(f"添加商品出错: {e}")
             InfoBar.error(
@@ -586,7 +573,7 @@ class ProductListPanel(QFrame):
             )
     
     def _delete_product(self, row: int):
-        product = self.current_products[row]
+        product = self.current_items[row]
         
         w = MessageBox(
             "确认删除", 
@@ -599,7 +586,6 @@ class ProductListPanel(QFrame):
             except RuntimeError as e:
                 InfoBar.error(title="删除失败", content=str(e), parent=self, position=InfoBarPosition.TOP)
                 return
-            self._load_all()
             self.product_deleted.emit(product.id)
             InfoBar.success(
                 title="删除成功",
@@ -732,6 +718,26 @@ class ProductDetailPanel(QFrame):
         
         self.desc_label.setText(product.description)
     
+    def refresh(self):
+        """显示当前商品的最新内容，商品已删除时清空"""
+        if self.current_product is None:
+            return
+        product = self.product_store.get_product_by_id(self.current_product.id)
+        if product:
+            self.load_product(product)
+            return
+        self.current_product = None
+        self.edit_btn.setEnabled(False)
+        self.title.setText("📦 商品详情")
+        self.id_label.setText("🆔 ID：-")
+        self.name_label.setText("📦 名称：-")
+        self.price_label.setText("💰 价格：-")
+        self.stock_label.setText("📊 库存：-")
+        self.cat_label.setText("📁 分类：-")
+        self.keywords_label.setText("🏷️ 关键词：-")
+        self.spec_label.setText("-")
+        self.desc_label.setText("-")
+    
     def _edit_product(self):
         """编辑商品"""
         if not self.current_product:
@@ -757,32 +763,7 @@ class ProductDetailPanel(QFrame):
                 if updated:
                     self.load_product(updated)
                 self.product_updated.emit()
-                try:
-                    from core.shared_data import KnowledgeStore
-                    index_error = getattr(KnowledgeStore(), "last_vector_index_error", None)
-                except Exception:
-                    index_error = None
-
-                if isinstance(index_error, dict) and index_error.get("type") == "dimension_mismatch":
-                    InfoBar.success(
-                        title="更新成功",
-                        content="商品信息已更新（向量索引未更新）",
-                        parent=self,
-                        position=InfoBarPosition.TOP
-                    )
-                    InfoBar.warning(
-                        title="需要重建索引",
-                        content="检测到Embedding维度变化，请在知识库页面点击“重建向量索引”",
-                        parent=self,
-                        position=InfoBarPosition.TOP
-                    )
-                else:
-                    InfoBar.success(
-                        title="更新成功",
-                        content="商品信息已更新，知识库已同步",
-                        parent=self,
-                        position=InfoBarPosition.TOP
-                    )
+                show_saved(self.window(), "商品已更新，相关知识已同步", KnowledgeStore().last_index_warning)
         except Exception as e:
             print(f"编辑商品出错: {e}")
             InfoBar.error(
@@ -927,13 +908,14 @@ class ProductInterface(QWidget):
         layout.addWidget(self.toolbar)
     
     def _on_category_selected(self, category: str):
-        self.product_list_panel.load_by_category(category)
+        self.product_list_panel.set_category(category)
     
     def _on_product_selected(self, product: ProductItem):
         self.detail_panel.load_product(product)
     
     def _on_product_changed(self, *args):
         """商品变更后刷新"""
-        self.category_panel.refresh()
         self.toolbar.refresh_stats()
-        self.product_list_panel._load_all()
+        self.product_list_panel.refresh()
+        self.category_panel.refresh(self.product_list_panel.current_category)
+        self.detail_panel.refresh()

@@ -141,10 +141,15 @@ def update_json(filepath: str, change: Callable[[dict], Any]) -> Any:
 
 def atomic_write_json(filepath: str, data: Any):
     """原子写入 JSON：先写临时文件再替换，写到一半崩溃也不会损坏原文件"""
+    atomic_write_bytes(filepath, json.dumps(data, ensure_ascii=False, indent=2).encode('utf-8'))
+
+
+def atomic_write_bytes(filepath: str, data: bytes):
+    """原子写入二进制内容"""
     tmp_path = f"{filepath}.{os.getpid()}.tmp"
     try:
-        with open(tmp_path, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        with open(tmp_path, 'wb') as f:
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
 

@@ -13,7 +13,7 @@ import logging
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Dict, List, Optional, Callable
+from typing import Dict, Optional, Callable, Tuple
 from threading import Lock
 from contextlib import contextmanager
 
@@ -115,9 +115,12 @@ class MetricCollector:
             "p50_duration": durations_sorted[n // 2],
             "p95_duration": durations_sorted[int(n * 0.95)] if n >= 20 else durations_sorted[-1],
             "p99_duration": durations_sorted[int(n * 0.99)] if n >= 100 else durations_sorted[-1],
-            "total_count": self._total_count,
-            "total_success": self._success_count
         }
+    
+    def get_totals(self) -> Tuple[int, int]:
+        """获取启动以来的 (总次数, 成功次数)，不受保留记录数限制"""
+        with self._lock:
+            return self._total_count, self._success_count
     
     def clear(self):
         """清空记录"""
@@ -150,8 +153,6 @@ class PerformanceMonitor:
             "embedding_api": MetricCollector("embedding_api"),
             "vector_search": MetricCollector("vector_search"),
             "keyword_search": MetricCollector("keyword_search"),
-            "knowledge_add": MetricCollector("knowledge_add"),
-            "knowledge_update": MetricCollector("knowledge_update"),
         }
         
         self._start_time = time.time()
@@ -180,20 +181,19 @@ class PerformanceMonitor:
         return {name: collector.get_stats(last_n) for name, collector in self._collectors.items()}
     
     def get_summary(self) -> dict:
-        """获取性能摘要"""
+        """获取性能摘要；请求数和成功率只统计对模型接口的调用，不含本地检索"""
         uptime = time.time() - self._start_time
         
-        stats = self.get_all_stats(last_n=100)
-        
-        # 计算总体指标
-        total_requests = sum(s.get("count", 0) for s in stats.values())
-        total_success = sum(s.get("count", 0) * s.get("success_rate", 0) for s in stats.values())
+        stats = self.get_all_stats()
+        totals = [self._collectors[name].get_totals() for name in ("chat_api", "embedding_api")]
+        total_requests = sum(count for count, _ in totals)
+        total_success = sum(success for _, success in totals)
         
         return {
             "uptime_seconds": uptime,
             "uptime_formatted": self._format_duration(uptime),
             "total_requests": total_requests,
-            "overall_success_rate": total_success / total_requests if total_requests > 0 else 0.0,
+            "overall_success_rate": total_success / total_requests if total_requests > 0 else None,
             "metrics": stats
         }
     
@@ -213,6 +213,7 @@ class PerformanceMonitor:
     def export_report(self) -> str:
         """导出性能报告"""
         summary = self.get_summary()
+        success_rate = summary["overall_success_rate"]
         
         lines = [
             "=" * 60,
@@ -221,8 +222,8 @@ class PerformanceMonitor:
             f"运行时长: {summary['uptime_formatted']}",
             "=" * 60,
             "",
-            f"总请求数: {summary['total_requests']}",
-            f"总体成功率: {summary['overall_success_rate']:.1%}",
+            f"模型接口请求数: {summary['total_requests']}",
+            f"请求成功率: {'暂无数据' if success_rate is None else f'{success_rate:.1%}'}",
             "",
             "-" * 60,
             "各指标详情:",

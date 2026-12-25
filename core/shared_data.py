@@ -243,6 +243,8 @@ class RAGSearchResult:
         self.confidence = 0.0
         self.search_method = "vector"  # "vector" or "keyword"
         self.final_prompt = ""  # 最终发送给LLM的完整提示词
+        self.top_k = 0
+        self.threshold = 0.0
     
     def to_dict(self) -> dict:
         return {
@@ -255,6 +257,8 @@ class RAGSearchResult:
             "context_text": self.context_text,
             "confidence": self.confidence,
             "search_method": self.search_method,
+            "top_k": self.top_k,
+            "threshold": self.threshold,
             "final_prompt": self.final_prompt
         }
 
@@ -287,7 +291,7 @@ class KnowledgeStore:
         self.config = Config()
         self._data_file = self._get_data_file()
         self._last_search_result: Optional[RAGSearchResult] = None
-        self._last_vector_index_error: Optional[dict] = None
+        self.last_index_warning: Optional[str] = None  # 最近一次保存知识时，向量索引没能更新的原因
         self._last_chunk_map: Dict[str, List[str]] = {}
         self._embedding_client = None
         self._vector_store = None
@@ -311,10 +315,6 @@ class KnowledgeStore:
                 pass
         return self._perf_monitor
 
-    @property
-    def last_vector_index_error(self) -> Optional[dict]:
-        return self._last_vector_index_error
-    
     def _get_embedding_client(self):
         """延迟加载Embedding客户端"""
         if self._embedding_client is None:
@@ -765,6 +765,10 @@ class KnowledgeStore:
             logger.info("%s，使用关键词检索", embedding_client.unavailable_reason())
             return []
 
+        if vector_store.is_model_outdated():
+            logger.warning("向量模型已更换但索引未重建，使用关键词检索")
+            return []
+
         uniq = []
         for q in queries:
             q = (q or "").strip()
@@ -823,6 +827,8 @@ class KnowledgeStore:
         self._last_search_result = RAGSearchResult()
         self._last_chunk_map = {}
         self._last_search_result.query = query
+        self._last_search_result.top_k = self.config.get("retrieval_top_k", 5)
+        self._last_search_result.threshold = threshold
         rewritten_query = self._rewrite_query(query)
         self._last_search_result.rewritten_query = rewritten_query
 
@@ -1174,11 +1180,6 @@ class KnowledgeStore:
     
     def add_item(self, question: str, answer: str, keywords: List[str], category: str = "通用") -> KnowledgeItem:
         """添加知识条目"""
-        # 性能监控
-        perf = self._get_perf_monitor()
-        if perf:
-            perf.record("knowledge_add", 0.0, True)
-        
         with self._transaction():
             # 生成新ID
             max_id = 0
@@ -1237,12 +1238,17 @@ class KnowledgeStore:
     
     def _add_to_vector_index(self, items: List[KnowledgeItem],
                              progress_callback: Callable[[str, int, int], None] = None) -> Optional[str]:
+        """更新向量索引，并把没能更新的原因记到 last_index_warning"""
+        self.last_index_warning = self._index_items(items, progress_callback)
+        return self.last_index_warning
+    
+    def _index_items(self, items: List[KnowledgeItem],
+                     progress_callback: Callable[[str, int, int], None] = None) -> Optional[str]:
         """将知识条目添加到向量索引（已存在的会被替换）
         
         Returns:
             没能全部更新时返回原因，成功返回 None
         """
-        self._last_vector_index_error = None
         embedding_client = self._get_embedding_client()
         vector_store = self._get_vector_store()
         
@@ -1252,6 +1258,9 @@ class KnowledgeStore:
         reason = embedding_client.unavailable_reason()
         if reason:
             return f"{reason}，向量索引未更新，将使用关键词检索"
+        
+        if vector_store.is_model_outdated():
+            return "向量模型已更换，请到知识库页面重建向量索引"
         
         chunk_ids, chunk_texts = self._chunk_items(items)
         vectors = dict(zip(chunk_ids, self._embed_chunks(chunk_texts, progress_callback)))
@@ -1267,9 +1276,8 @@ class KnowledgeStore:
                 continue
             for cid in cids:
                 if not vector_store.add_vector(cid, vectors[cid]):
-                    self._last_vector_index_error = vector_store.last_error
                     logger.warning("向量索引未更新: %s", cid)
-                    return "Embedding 模型已变化，请到知识库页面重建向量索引"
+                    return "向量维度与现有索引不一致，请到知识库页面重建向量索引"
             # 内容变短后清理多余的旧分块
             vector_store.remove_vector(item_id)
             vector_store.remove_vectors_by_prefix(f"{item_id}#", keep=tuple(cids))
@@ -1336,7 +1344,6 @@ class KnowledgeStore:
         
         先算完全部向量再替换旧索引，中途断网或接口报错时原索引仍可使用。
         """
-        self._last_vector_index_error = None
         embedding_client = self._get_embedding_client()
         vector_store = self._get_vector_store()
         
@@ -1368,7 +1375,6 @@ class KnowledgeStore:
         if progress_callback:
             progress_callback("写入索引", 0, max(total, 1))
         if not vector_store.replace_all(entries):
-            self._last_vector_index_error = getattr(vector_store, "last_error", None)
             return False, "写入索引失败，已保留原有索引，请检查Embedding模型"
         if progress_callback:
             progress_callback("写入索引", max(total, 1), max(total, 1))

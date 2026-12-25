@@ -4,6 +4,8 @@
 提供日志查看、搜索、清理等功能
 """
 
+import re
+
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFrame,
     QSplitter, QFileDialog, QApplication
@@ -97,14 +99,14 @@ class LogViewerPanel(QFrame):
         search_row = QHBoxLayout()
         self.search_edit = SearchLineEdit()
         self.search_edit.setPlaceholderText("搜索日志内容...")
-        self.search_edit.textChanged.connect(self._on_search)
+        self.search_edit.textChanged.connect(self._refresh_log)
         search_row.addWidget(self.search_edit)
         
         # 级别过滤
         search_row.addWidget(BodyLabel("级别过滤:"))
         self.level_combo = ComboBox()
         self.level_combo.addItems(["全部", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"])
-        self.level_combo.currentTextChanged.connect(self._filter_by_level)
+        self.level_combo.currentTextChanged.connect(self._refresh_log)
         search_row.addWidget(self.level_combo)
         
         layout.addLayout(search_row)
@@ -137,16 +139,21 @@ class LogViewerPanel(QFrame):
         layout.addLayout(status_row)
     
     def _load_log_files(self):
-        """加载日志文件列表"""
+        """加载日志文件列表，保留当前选中的文件"""
+        selected = self.current_file
+        self.file_combo.blockSignals(True)
         self.file_combo.clear()
         files = self.log_manager.get_log_files()
         for f in files:
             size_str = self._format_size(f["size"])
             self.file_combo.addItem(f"{f['name']} ({size_str})", userData=f["name"])
         
-        if files:
-            self.current_file = files[0]["name"]
-            self._refresh_log()
+        names = [f["name"] for f in files]
+        if names:
+            self.current_file = selected if selected in names else names[0]
+            self.file_combo.setCurrentIndex(names.index(self.current_file))
+        self.file_combo.blockSignals(False)
+        self._refresh_log()
     
     def _format_size(self, size: int) -> str:
         """格式化文件大小"""
@@ -165,28 +172,43 @@ class LogViewerPanel(QFrame):
             self._refresh_log()
     
     def _refresh_log(self):
-        """刷新日志内容"""
+        """读取日志，按级别和搜索内容筛选后显示"""
         if not self.current_file:
             return
         
         lines = self.lines_spin.value()
         content = self.log_manager.read_log(self.current_file, lines)
         
+        # 一条日志可能有多行（例如报错堆栈），按条筛选
+        entries = re.split(r"(?m)^(?=\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \| )", content)
+        level = self.level_combo.currentText()
+        keyword = self.search_edit.text().strip().lower()
+        filtered = level != "全部" or bool(keyword)
+        if level != "全部":
+            entries = [e for e in entries if f"| {level}" in e.split("\n", 1)[0]]
+        if keyword:
+            entries = [e for e in entries if keyword in e.lower()]
+        content = "".join(entries)
+        
+        # 更新状态
+        line_count = content.count('\n')
+        self.line_count_label.setText(f"{line_count} 行" + (" (已过滤)" if filtered else ""))
+        self.status_label.setText(f"已加载: {self.current_file}")
+        
+        # 内容没变时不重绘，避免打断选中和滚动
+        if content == self.log_text.toPlainText():
+            return
+        
         # 保存当前滚动位置
         scrollbar = self.log_text.verticalScrollBar()
-        at_bottom = scrollbar.value() >= scrollbar.maximum() - 10
+        position = scrollbar.value()
+        at_bottom = position >= scrollbar.maximum() - 10
         
         self.log_text.setPlainText(content)
         self._highlight_log_levels()
         
         # 如果之前在底部，保持在底部
-        if at_bottom:
-            scrollbar.setValue(scrollbar.maximum())
-        
-        # 更新状态
-        line_count = content.count('\n')
-        self.line_count_label.setText(f"{line_count} 行")
-        self.status_label.setText(f"已加载: {self.current_file}")
+        scrollbar.setValue(scrollbar.maximum() if at_bottom else position)
     
     def _highlight_log_levels(self):
         """高亮日志级别"""
@@ -217,36 +239,6 @@ class LogViewerPanel(QFrame):
                 cursor.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, len(level) + 2)
                 cursor.mergeCharFormat(fmt)
                 start = pos + 1
-    
-    def _on_search(self, text: str):
-        """搜索日志"""
-        if not text:
-            self._refresh_log()
-            return
-        
-        content = self.log_text.toPlainText()
-        lines = content.split('\n')
-        filtered = [line for line in lines if text.lower() in line.lower()]
-        
-        self.log_text.setPlainText('\n'.join(filtered))
-        self.line_count_label.setText(f"{len(filtered)} 行 (已过滤)")
-    
-    def _filter_by_level(self, level: str):
-        """按级别过滤"""
-        if level == "全部":
-            self._refresh_log()
-            return
-        
-        if not self.current_file:
-            return
-        
-        lines = self.lines_spin.value()
-        content = self.log_manager.read_log(self.current_file, lines)
-        lines_list = content.split('\n')
-        filtered = [line for line in lines_list if f"| {level}" in line]
-        
-        self.log_text.setPlainText('\n'.join(filtered))
-        self.line_count_label.setText(f"{len(filtered)} 行 ({level})")
     
     def _toggle_auto_refresh(self, checked: bool):
         """切换自动刷新"""

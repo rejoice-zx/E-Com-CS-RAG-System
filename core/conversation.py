@@ -48,6 +48,16 @@ class Message:
         )
 
 
+HUMAN_REPLY_PREFIX = "[人工客服] "
+
+
+def split_human_reply(content: str) -> Tuple[bool, str]:
+    """判断是否人工客服的回复，返回 (是否人工回复, 去掉前缀的内容)"""
+    if content.startswith(HUMAN_REPLY_PREFIX):
+        return True, content[len(HUMAN_REPLY_PREFIX):]
+    return False, content
+
+
 class Conversation:
     """对话类"""
     
@@ -86,10 +96,13 @@ class Conversation:
         """是否已转人工（等待接入或处理中）"""
         return self.status in (self.STATUS_PENDING_HUMAN, self.STATUS_HUMAN_HANDLING)
     
-    def transfer_to_human(self):
-        """转人工客服"""
+    def transfer_to_human(self) -> bool:
+        """转人工客服；已在等待或处理中时不改变状态，返回 False"""
+        if self.in_human_service:
+            return False
         self.status = self.STATUS_PENDING_HUMAN
-        self.updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.add_message("assistant", "📞 您的对话已转接至人工客服，请稍候...")
+        return True
     
     def accept_by_human(self, agent_id: str = "human_agent"):
         """人工客服接入"""
@@ -100,7 +113,7 @@ class Conversation:
     def close_human_service(self):
         """关闭人工服务"""
         self.status = self.STATUS_HUMAN_CLOSED
-        self.updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.add_message("assistant", "📞 人工服务已结束，感谢您的咨询。如还有问题，可以继续提问。")
     
     def mark_resolved(self):
         """标记为已解决；人工服务中的对话同时结束人工服务"""

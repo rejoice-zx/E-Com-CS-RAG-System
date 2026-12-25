@@ -39,8 +39,7 @@ class EmbeddingClient:
     # 支持的Embedding模型映射
     MODEL_MAPPING = {
         "bge-large-zh": "BAAI/bge-large-zh-v1.5",
-        "m3e-base": "BAAI/bge-m3",
-        "text-embedding-ada-002": "BAAI/bge-large-zh-v1.5"  # 使用bge作为替代
+        "bge-m3": "BAAI/bge-m3",
     }
     
     def __new__(cls):
