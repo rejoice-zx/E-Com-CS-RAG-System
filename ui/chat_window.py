@@ -64,6 +64,8 @@ class ChatWindow(QMainWindow):
         login_dialog = LoginDialog(self)
         if login_dialog.exec():
             # 登录成功，打开管理后台
-            self.admin_window = MainWindow()
+            from core.permissions import get_permission_manager
+            user = get_permission_manager().get_current_user()
+            self.admin_window = MainWindow(username=user.username, role=user.role)
             self.admin_window.show()
 

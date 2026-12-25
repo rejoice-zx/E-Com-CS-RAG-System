@@ -123,13 +123,13 @@ class PerformanceInterface(QWidget):
         self.uptime_card = MetricCard("运行时长")
         overview_layout.addWidget(self.uptime_card)
         
-        self.requests_card = MetricCard("总请求数")
+        self.requests_card = MetricCard("模型接口请求数")
         overview_layout.addWidget(self.requests_card)
         
-        self.success_card = MetricCard("总体成功率")
+        self.success_card = MetricCard("接口成功率")
         overview_layout.addWidget(self.success_card)
         
-        self.avg_time_card = MetricCard("平均响应时间")
+        self.avg_time_card = MetricCard("AI 回复平均耗时")
         overview_layout.addWidget(self.avg_time_card)
         
         layout.addLayout(overview_layout)
@@ -208,28 +208,27 @@ class PerformanceInterface(QWidget):
         
         self.requests_card.set_value(
             str(summary["total_requests"]),
-            "次操作"
+            "对话和向量化，启动以来"
         )
         
         success_rate = summary["overall_success_rate"]
-        self.success_card.set_value(
-            f"{success_rate:.1%}",
-            "成功" if success_rate >= 0.95 else "需关注" if success_rate >= 0.8 else "异常"
-        )
+        if success_rate is None:
+            self.success_card.set_value("-", "暂无数据")
+        else:
+            self.success_card.set_value(
+                f"{success_rate:.1%}",
+                "正常" if success_rate >= 0.95 else "需关注" if success_rate >= 0.8 else "异常"
+            )
         
-        # 计算平均响应时间
-        total_duration = 0
-        total_count = 0
-        for s in stats.values():
-            if s["count"] > 0:
-                total_duration += s["avg_duration"] * s["count"]
-                total_count += s["count"]
-        
-        avg_time = total_duration / total_count if total_count > 0 else 0
-        self.avg_time_card.set_value(
-            f"{avg_time*1000:.0f}ms",
-            "快速" if avg_time < 0.5 else "正常" if avg_time < 2 else "较慢"
-        )
+        chat = stats["chat_api"]
+        if chat["count"] == 0:
+            self.avg_time_card.set_value("-", "暂无数据")
+        else:
+            avg_time = chat["avg_duration"]
+            self.avg_time_card.set_value(
+                f"{avg_time*1000:.0f}ms",
+                "快速" if avg_time < 0.5 else "正常" if avg_time < 5 else "较慢"
+            )
         
         # 更新表格
         self._update_table(stats)
@@ -237,7 +236,8 @@ class PerformanceInterface(QWidget):
         # 更新状态
         from datetime import datetime
         self.last_update_label.setText(f"最后更新: {datetime.now().strftime('%H:%M:%S')}")
-        self.status_label.setText(f"已加载 {len(stats)} 个指标")
+        active = sum(1 for s in stats.values() if s["count"] > 0)
+        self.status_label.setText(f"{active} 个指标有数据" if active else "暂无数据，产生对话或检索后会显示在这里")
     
     def _update_table(self, stats: dict):
         """更新表格数据"""
@@ -247,8 +247,6 @@ class PerformanceInterface(QWidget):
             "embedding_api": "🔢 Embedding API",
             "vector_search": "🔍 向量检索",
             "keyword_search": "📝 关键词搜索",
-            "knowledge_add": "➕ 知识库添加",
-            "knowledge_update": "✏️ 知识库更新",
         }
         
         # 过滤有数据的指标

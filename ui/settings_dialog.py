@@ -3,22 +3,33 @@
 设置对话框模块 - 使用 Fluent Widgets
 """
 
-from PySide6.QtWidgets import (
-    QVBoxLayout, QHBoxLayout, QWidget, QFormLayout
-)
-from PySide6.QtCore import Qt, Signal
-
-import os
+from PySide6.QtWidgets import QVBoxLayout, QHBoxLayout
+from PySide6.QtCore import Qt, Signal, QObject, QThread
 
 from qfluentwidgets import (
     MessageBoxBase, SubtitleLabel, BodyLabel,
     SpinBox, LineEdit, ComboBox, Slider,
-    PrimaryPushButton, PushButton, PasswordLineEdit,
+    PushButton, PasswordLineEdit,
     CardWidget, InfoBar, InfoBarPosition
 )
 
 from core.config import Config
 from core.api_client import APIClient
+from core.llm_providers import get_provider
+from core.ui_utils import track_thread
+
+
+class ConnectionTestWorker(QObject):
+    """测试连接工作线程"""
+    finished = Signal(bool, str)
+    
+    def __init__(self, provider):
+        super().__init__()
+        self._provider = provider
+    
+    def run(self):
+        success, message = self._provider.test_connection()
+        self.finished.emit(success, message)
 
 
 class SettingsDialog(MessageBoxBase):
@@ -30,6 +41,8 @@ class SettingsDialog(MessageBoxBase):
         super().__init__(parent)
         self.config = Config()
         self.api_client = APIClient()
+        self._test_thread: QThread | None = None
+        self._test_worker: ConnectionTestWorker | None = None
         
         self.titleLabel = SubtitleLabel("设置")
         self.viewLayout.addWidget(self.titleLabel)
@@ -39,8 +52,6 @@ class SettingsDialog(MessageBoxBase):
         
         self.yesButton.setText("保存")
         self.cancelButton.setText("取消")
-        
-        self.yesButton.clicked.connect(self._save_settings)
         
         self.widget.setMinimumWidth(500)
     
@@ -67,6 +78,10 @@ class SettingsDialog(MessageBoxBase):
         provider_row.addWidget(self.provider_combo)
         provider_row.addStretch()
         api_layout.addLayout(provider_row)
+        
+        self.embedding_hint = BodyLabel("该服务商不支持知识库使用的向量模型，检索将改用关键词匹配")
+        self.embedding_hint.setStyleSheet("color: #d48806; font-size: 12px;")
+        api_layout.addWidget(self.embedding_hint)
         
         # API地址
         url_row = QHBoxLayout()
@@ -149,56 +164,54 @@ class SettingsDialog(MessageBoxBase):
         
         self.viewLayout.addWidget(adv_card)
     
+    def _selected_provider(self) -> str:
+        return self._providers[self.provider_combo.currentIndex()]["name"]
+    
+    def _is_provider_switched(self) -> bool:
+        return self._selected_provider() != self.config.get("llm_provider", "siliconflow")
+    
+    def _selected_model(self) -> str:
+        """优先使用自定义模型名称"""
+        return self.custom_model_input.text().strip() or self.model_combo.currentText().strip()
+    
     def _on_provider_changed(self, index: int):
-        """提供商切换时更新模型列表和默认API地址"""
+        """提供商切换时更新模型列表、API地址和密钥提示"""
         if index < 0 or index >= len(self._providers):
             return
         
         provider = self._providers[index]
+        switched = self._is_provider_switched()
         
-        # 更新API地址占位符
+        # 自定义地址和密钥属于原来的服务商，切换后不沿用
         self.api_url.setPlaceholderText(provider["default_api_url"])
+        self.api_url.setText("" if switched else self.config.get("api_base_url", "", include_env=False))
+        self.api_key.clear()
+        if switched:
+            has_key = self.config.get_provider_env_key(provider["name"])
+            self.api_key.setPlaceholderText("已从环境变量读取" if has_key else "请输入该服务商的 API 密钥")
+        else:
+            self.api_key.setPlaceholderText("已配置（不显示）" if self.config.get("api_key", "") else "sk-...")
+        self.embedding_hint.setVisible(provider["name"] != "siliconflow")
         
         # 更新模型列表
         self.model_combo.clear()
         self.model_combo.addItems(provider["supported_models"])
-        
-        # 设置默认模型
-        default_model = provider["default_model"]
-        idx = self.model_combo.findText(default_model)
-        if idx >= 0:
-            self.model_combo.setCurrentIndex(idx)
+        model = provider["default_model"] if switched else self.config.get("model_name", "") or provider["default_model"]
+        if self.model_combo.findText(model) >= 0:
+            self.model_combo.setCurrentText(model)
+            self.custom_model_input.clear()
+        else:
+            # 模型不在列表中，放到自定义输入框
+            self.custom_model_input.setText(model)
     
     def _load_settings(self):
         """加载设置"""
-        # 加载提供商
         current_provider = self.config.get("llm_provider", "siliconflow")
         for i, p in enumerate(self._providers):
             if p["name"] == current_provider:
                 self.provider_combo.setCurrentIndex(i)
                 break
-        
-        # 触发一次提供商变更以更新模型列表
         self._on_provider_changed(self.provider_combo.currentIndex())
-        
-        # 加载API地址
-        self.api_url.setText(self.config.get("api_base_url", "", include_env=False))
-        
-        # 加载API密钥状态
-        configured_key = bool(self.config.get("api_key", "", include_env=True))
-        self.api_key.setText("")
-        self.api_key.setPlaceholderText("已配置（不显示）" if configured_key else "sk-...")
-        
-        # 加载模型
-        model_name = self.config.get("model_name", "")
-        if model_name:
-            idx = self.model_combo.findText(model_name)
-            if idx >= 0:
-                self.model_combo.setCurrentIndex(idx)
-                self.custom_model_input.setText("")
-            else:
-                # 模型不在列表中，放到自定义输入框
-                self.custom_model_input.setText(model_name)
         
         # 加载高级设置
         self.max_tokens.setValue(self.config.get("max_tokens", 2048))
@@ -206,98 +219,88 @@ class SettingsDialog(MessageBoxBase):
         self.temp_slider.setValue(temp)
         self.temp_label.setText(f"{temp/100:.1f}")
     
-    def _save_settings(self):
+    def _show_error(self, title: str, message: str):
+        InfoBar.error(title=title, content=message, parent=self, position=InfoBarPosition.TOP)
+    
+    def _needs_new_key(self) -> bool:
+        """换了服务商却没提供新密钥：不能把原服务商的密钥发给新服务商"""
+        return (
+            self._is_provider_switched()
+            and not self.api_key.text().strip()
+            and not self.config.get_provider_env_key(self._selected_provider())
+        )
+    
+    def validate(self) -> bool:
+        """点击保存时调用，返回 False 则不关闭对话框"""
+        if self._needs_new_key():
+            self._show_error("无法保存", "更换服务商后，请输入该服务商的 API 密钥")
+            return False
+        return self._save_settings()
+    
+    def _save_settings(self) -> bool:
         """保存设置"""
-        # 获取选中的提供商
-        provider_index = self.provider_combo.currentIndex()
-        provider_name = self._providers[provider_index]["name"] if provider_index >= 0 else "siliconflow"
-        
-        # 优先使用自定义模型名称
-        custom_model = self.custom_model_input.text().strip()
-        model_name = custom_model if custom_model else self.model_combo.currentText().strip()
-        
         settings: dict = {
-            "llm_provider": provider_name,
+            "llm_provider": self._selected_provider(),
             "api_base_url": self.api_url.text().strip(),
-            "model_name": model_name,
+            "model_name": self._selected_model(),
             "max_tokens": self.max_tokens.value(),
             "temperature": self.temp_slider.value() / 100
         }
-
         api_key = self.api_key.text().strip()
-        if api_key:
-            self.config.set("api_key", api_key)
-            self.api_key.setText("")
-            self.api_key.setPlaceholderText("已配置（已保存）")
+        if api_key or self._is_provider_switched():
+            # 切换后没输入新密钥，说明使用环境变量里的，要清掉原服务商的密钥
+            settings["api_key"] = api_key
         
-        self.config.update(settings)
-        
-        # 重新加载API客户端的提供商
+        saved = self.config.update(settings)
         self.api_client.reload_provider()
-        
         self.settings_changed.emit()
+        if not saved:
+            self._show_error("保存失败", "设置只在本次运行有效，请检查 data 目录是否可写后重试")
+        return saved
     
     def _test_connection(self):
-        """测试API连接"""
-        # 临时应用当前设置进行测试
-        provider_index = self.provider_combo.currentIndex()
-        if provider_index < 0:
-            InfoBar.error(
-                title="测试失败",
-                content="请选择服务商",
-                parent=self,
-                position=InfoBarPosition.TOP
-            )
+        """用当前填写的内容测试连接，在后台线程进行"""
+        if self._test_thread is not None:
+            return
+        if self._needs_new_key():
+            self._show_error("测试失败", "请输入该服务商的 API 密钥")
             return
         
-        provider_name = self._providers[provider_index]["name"]
-        api_key = self.api_key.text().strip() or self.config.get("api_key", "")
-        api_url = self.api_url.text().strip() or None
-        
-        # 优先使用自定义模型
-        custom_model = self.custom_model_input.text().strip()
-        model = custom_model if custom_model else self.model_combo.currentText().strip() or None
-        
+        provider_name = self._selected_provider()
+        api_key = self.api_key.text().strip()
         if not api_key:
-            InfoBar.error(
-                title="测试失败",
-                content="请输入API密钥",
-                parent=self,
-                position=InfoBarPosition.TOP
-            )
+            api_key = (self.config.get_provider_env_key(provider_name) if self._is_provider_switched()
+                       else self.config.get("api_key", ""))
+        if not api_key:
+            self._show_error("测试失败", "请输入API密钥")
             return
         
+        provider = get_provider(provider_name)(
+            api_key=api_key,
+            api_url=self.api_url.text().strip() or None,
+            model=self._selected_model() or None
+        )
         self.test_btn.setEnabled(False)
         self.test_btn.setText("测试中...")
         
-        try:
-            # 创建临时提供商进行测试
-            from core.llm_providers import get_provider
-            provider_class = get_provider(provider_name)
-            provider = provider_class(api_key=api_key, api_url=api_url, model=model)
-            success, message = provider.test_connection()
-            
-            if success:
-                InfoBar.success(
-                    title="连接成功",
-                    content=message,
-                    parent=self,
-                    position=InfoBarPosition.TOP
-                )
-            else:
-                InfoBar.error(
-                    title="连接失败",
-                    content=message,
-                    parent=self,
-                    position=InfoBarPosition.TOP
-                )
-        except Exception as e:
-            InfoBar.error(
-                title="测试失败",
-                content=str(e),
-                parent=self,
-                position=InfoBarPosition.TOP
-            )
-        finally:
-            self.test_btn.setEnabled(True)
-            self.test_btn.setText("测试连接")
+        self._test_thread = QThread()
+        self._test_worker = ConnectionTestWorker(provider)
+        self._test_worker.moveToThread(self._test_thread)
+        self._test_thread.started.connect(self._test_worker.run)
+        self._test_worker.finished.connect(self._on_test_finished)
+        self._test_worker.finished.connect(self._test_thread.quit)
+        self._test_thread.finished.connect(self._on_test_thread_finished)
+        self._test_thread.start()
+        track_thread(self._test_thread, self._test_worker)
+    
+    def _on_test_finished(self, success: bool, message: str):
+        if success:
+            InfoBar.success(title="连接成功", content=message, parent=self, position=InfoBarPosition.TOP)
+        else:
+            self._show_error("连接失败", message)
+    
+    def _on_test_thread_finished(self):
+        self._test_worker = None
+        self._test_thread = None
+        self.test_btn.setEnabled(True)
+        self.test_btn.setText("测试连接")

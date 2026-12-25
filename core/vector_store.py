@@ -14,11 +14,15 @@
 
 import os
 import json
+import threading
 import numpy as np
 import logging
+from functools import wraps
 from typing import List, Tuple, Optional, Dict
 from enum import Enum
 
+from core.config import Config, EMBEDDING_MODEL_ALIASES
+from core.file_lock import FileLock, atomic_write_bytes, atomic_write_json
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +32,16 @@ try:
 except ImportError:
     FAISS_AVAILABLE = False
     logger.warning("faiss-cpu未安装，将使用简单的numpy检索")
+
+
+def _synchronized(method):
+    """同一时间只允许一个线程操作索引，操作前先读取其他进程保存的新索引"""
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            self._reload_if_changed()
+            return method(self, *args, **kwargs)
+    return wrapper
 
 
 class IndexType(Enum):
@@ -59,6 +73,7 @@ class VectorStore:
             return
         self._initialized = True
         
+        self._lock = threading.RLock()
         self._dimension = 1024  # 默认维度，会根据实际embedding动态调整
         self._index = None
         self._index_type: IndexType = IndexType.FLAT
@@ -66,6 +81,9 @@ class VectorStore:
         self._reverse_map: Dict[str, int] = {}  # 知识ID -> FAISS内部ID
         self._next_id = 0
         self._built_embedding_model: Optional[str] = None
+        self._built_chunking: Optional[List[int]] = None  # 建索引时的 [分块大小, 重叠大小]
+        self._dirty = False  # 有未存盘的修改
+        self._signature: Optional[Tuple[int, int]] = None  # 已加载的映射文件的 (修改时间, 大小)
         self._last_error: Optional[dict] = None
         self._pending_vectors: List[Tuple[int, np.ndarray]] = []  # IVF训练前暂存
         self._is_trained = False
@@ -83,12 +101,34 @@ class VectorStore:
         os.makedirs(data_dir, exist_ok=True)
         return data_dir
 
-    def _get_current_embedding_model(self) -> Optional[str]:
+    @staticmethod
+    def _get_current_embedding_model() -> str:
+        return Config().get("embedding_model")
+    
+    @staticmethod
+    def _get_current_chunking() -> List[int]:
+        config = Config()
+        return [config.get("chunk_size", 500), config.get("chunk_overlap", 50)]
+    
+    def _mark_built(self):
+        """记录建索引时使用的模型和分块参数"""
+        self._built_embedding_model = self._get_current_embedding_model()
+        self._built_chunking = self._get_current_chunking()
+    
+    def _get_signature(self) -> Optional[Tuple[int, int]]:
         try:
-            from core.config import Config
-            return Config().get("embedding_model")
-        except Exception:
+            stat = os.stat(self._map_file)
+            return stat.st_mtime_ns, stat.st_size
+        except OSError:
             return None
+    
+    def _reload_if_changed(self):
+        """其他进程保存过索引时重新加载"""
+        if self._dirty:
+            return
+        signature = self._get_signature()
+        if signature is not None and signature != self._signature:
+            self._load_index()
     
     def _create_index(self, dimension: int, embedding_model: Optional[str] = None, 
                        index_type: IndexType = IndexType.AUTO, expected_count: int = 0):
@@ -151,7 +191,17 @@ class VectorStore:
             self._is_trained = True
     
     def _load_index(self):
-        """加载索引"""
+        """加载索引；与保存使用同一把锁，避免读到一新一旧的两个文件"""
+        try:
+            with FileLock(self._map_file, timeout=5.0):
+                self._signature = self._get_signature()
+                self._read_index_files()
+        except OSError:
+            logger.exception("加载向量索引失败")
+            if self._index is None:
+                self._create_index(self._dimension)
+    
+    def _read_index_files(self):
         # 加载ID映射
         if os.path.exists(self._map_file):
             try:
@@ -161,7 +211,9 @@ class VectorStore:
                     self._reverse_map = data.get("reverse_map", {})
                     self._next_id = data.get("next_id", 0)
                     self._dimension = data.get("dimension", 1024)
-                    self._built_embedding_model = data.get("embedding_model")
+                    model = data.get("embedding_model")
+                    self._built_embedding_model = EMBEDDING_MODEL_ALIASES.get(model, model)
+                    self._built_chunking = data.get("chunking")
                     # 加载索引类型
                     index_type_str = data.get("index_type", "flat")
                     try:
@@ -175,7 +227,9 @@ class VectorStore:
         # 加载FAISS索引
         if FAISS_AVAILABLE and os.path.exists(self._index_file):
             try:
-                loaded = faiss.read_index(self._index_file)
+                # 由 Python 读写文件：FAISS 自己的文件接口在 Windows 上不支持中文路径
+                with open(self._index_file, 'rb') as f:
+                    loaded = faiss.deserialize_index(np.frombuffer(f.read(), dtype=np.uint8))
                 self._index = loaded
                 
                 # 检测索引类型
@@ -219,35 +273,43 @@ class VectorStore:
                            self._index_type.value, self._dimension, self._index.ntotal)
             except Exception as e:
                 logger.exception("加载FAISS索引失败")
-                self._create_index(self._dimension)
+                self._reset()
         else:
-            self._create_index(self._dimension)
+            self._reset()
     
-    def _save_index(self):
-        """保存索引"""
-        # 保存ID映射
+    def _reset(self):
+        """重置为空索引"""
+        self._id_map = {}
+        self._reverse_map = {}
+        self._next_id = 0
+        self._create_index(self._dimension, embedding_model=self._get_current_embedding_model())
+    
+    def _save_index(self) -> bool:
+        """保存索引，返回是否成功"""
+        data = {
+            "id_map": {str(k): v for k, v in self._id_map.items()},
+            "reverse_map": self._reverse_map,
+            "next_id": self._next_id,
+            "dimension": self._dimension,
+            "embedding_model": self._built_embedding_model,
+            "chunking": self._built_chunking,
+            "index_type": self._index_type.value,
+            "is_trained": self._is_trained
+        }
         try:
-            data = {
-                "id_map": {str(k): v for k, v in self._id_map.items()},
-                "reverse_map": self._reverse_map,
-                "next_id": self._next_id,
-                "dimension": self._dimension,
-                "embedding_model": self._built_embedding_model,
-                "index_type": self._index_type.value,
-                "is_trained": self._is_trained
-            }
-            with open(self._map_file, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            logger.exception("保存向量映射失败")
-        
-        # 保存FAISS索引
-        if FAISS_AVAILABLE and self._index is not None:
-            try:
-                faiss.write_index(self._index, self._index_file)
-            except Exception as e:
-                logger.exception("保存FAISS索引失败")
+            with FileLock(self._map_file, timeout=5.0):
+                if FAISS_AVAILABLE and self._index is not None:
+                    atomic_write_bytes(self._index_file, faiss.serialize_index(self._index).tobytes())
+                # 映射文件最后写，其他进程据此判断索引有没有更新
+                atomic_write_json(self._map_file, data)
+                self._signature = self._get_signature()
+        except OSError:
+            logger.exception("保存向量索引失败")
+            return False
+        self._dirty = False
+        return True
     
+    @_synchronized
     def add_vector(self, item_id: str, vector: List[float]) -> bool:
         """
         添加向量
@@ -261,6 +323,9 @@ class VectorStore:
         """
         if not vector:
             return False
+        
+        if not self._id_map:
+            self._mark_built()
         
         # 检查维度
         if len(vector) != self._dimension:
@@ -312,6 +377,7 @@ class VectorStore:
         # 更新映射
         self._id_map[internal_id] = item_id
         self._reverse_map[item_id] = internal_id
+        self._dirty = True
         
         return True
     
@@ -365,6 +431,7 @@ class VectorStore:
             logger.exception("训练IVF索引失败")
             return False
     
+    @_synchronized
     def remove_vector(self, item_id: str) -> bool:
         """
         删除向量（标记删除，实际不从FAISS移除）
@@ -395,20 +462,24 @@ class VectorStore:
         if internal_id in self._id_map:
             del self._id_map[internal_id]
         del self._reverse_map[item_id]
+        self._dirty = True
         
         return True
 
-    def remove_vectors_by_prefix(self, prefix: str) -> int:
+    @_synchronized
+    def remove_vectors_by_prefix(self, prefix: str, keep: Tuple[str, ...] = ()) -> int:
+        """删除指定前缀的向量，keep 中的除外"""
         if not prefix:
             return 0
         keys = list(self._reverse_map.keys())
         removed = 0
         for k in keys:
-            if k == prefix or k.startswith(prefix):
+            if k.startswith(prefix) and k not in keep:
                 if self.remove_vector(k):
                     removed += 1
         return removed
     
+    @_synchronized
     def search(self, query_vector: List[float], top_k: int = 5) -> List[Tuple[str, float]]:
         """
         搜索相似向量
@@ -422,6 +493,9 @@ class VectorStore:
         """
         if not query_vector:
             return []
+
+        # 清除上一次查询留下的错误，否则之后的正常查询也会被当成失败
+        self._last_error = None
 
         if len(query_vector) != self._dimension:
             self._last_error = {
@@ -516,11 +590,13 @@ class VectorStore:
         scores.sort(key=lambda x: x[1], reverse=True)
         return scores[:top_k]
     
+    @_synchronized
     def save(self):
         """保存索引到磁盘"""
-        self._save_index()
-        logger.info("向量索引已保存，共%s条", len(self._id_map))
+        if self._save_index():
+            logger.info("向量索引已保存，共%s条", len(self._id_map))
     
+    @_synchronized
     def clear(self):
         """清空索引"""
         self._create_index(self._dimension, embedding_model=self._get_current_embedding_model())
@@ -529,10 +605,59 @@ class VectorStore:
         self._next_id = 0
         self._last_error = None
         self._pending_vectors = []
+        self._mark_built()
+        self._dirty = True
         if hasattr(self, '_vectors'):
             self._vectors = []
     
+    @_synchronized
+    def replace_all(self, entries: List[Tuple[str, List[float]]]) -> bool:
+        """用一批新向量整体替换索引并存盘；数据有误时保留原索引
+        
+        Args:
+            entries: [(向量ID, 向量), ...]
+        """
+        if not entries:
+            self.clear()
+            self.save()
+            return True
+        
+        dimension = len(entries[0][1])
+        for _, vector in entries:
+            if len(vector) != dimension:
+                self._last_error = {
+                    "type": "dimension_mismatch",
+                    "expected": dimension,
+                    "actual": len(vector),
+                    "op": "replace_all",
+                }
+                return False
+        
+        vectors = np.array([vector for _, vector in entries], dtype=np.float32)
+        new_index = None
+        if FAISS_AVAILABLE:
+            faiss.normalize_L2(vectors)
+            new_index = faiss.IndexIDMap2(faiss.IndexFlatIP(dimension))
+            new_index.add_with_ids(vectors, np.arange(len(entries), dtype=np.int64))
+        else:
+            self._vectors = list(vectors)
+        
+        self._index = new_index
+        self._id_map = {i: item_id for i, (item_id, _) in enumerate(entries)}
+        self._reverse_map = {item_id: i for i, item_id in self._id_map.items()}
+        self._next_id = len(entries)
+        self._dimension = dimension
+        self._index_type = IndexType.FLAT
+        self._is_trained = True
+        self._pending_vectors = []
+        self._mark_built()
+        self._last_error = None
+        self._dirty = True
+        self.save()
+        return True
+    
     @property
+    @_synchronized
     def count(self) -> int:
         """获取向量数量"""
         return len(self._id_map)
@@ -570,31 +695,20 @@ class VectorStore:
         
         return False, f"维度不匹配：索引维度为 {self._dimension}，当前模型维度为 {expected_dimension}。请重建向量索引。"
     
-    def needs_rebuild(self, current_embedding_model: str = None) -> Tuple[bool, str]:
-        """检查是否需要重建索引
-        
-        Args:
-            current_embedding_model: 当前使用的embedding模型名称
-        
-        Returns:
-            (是否需要重建, 原因说明)
-        """
-        # 检查索引是否为空
-        if self._index is None or (FAISS_AVAILABLE and self._index.ntotal == 0):
-            if len(self._id_map) == 0:
-                return False, "索引为空，无需重建"
-            return True, "索引数据丢失，需要重建"
-        
-        # 检查embedding模型是否变更
-        if current_embedding_model and self._built_embedding_model:
-            if current_embedding_model != self._built_embedding_model:
-                return True, f"Embedding模型已变更（{self._built_embedding_model} → {current_embedding_model}），建议重建索引"
-        
-        # 检查是否有维度不匹配错误
-        if self._last_error and self._last_error.get("type") == "dimension_mismatch":
-            return True, f"向量维度不匹配（索引: {self._last_error.get('expected')}, 当前: {self._last_error.get('actual')}），需要重建索引"
-        
-        return False, "索引状态正常"
+    @_synchronized
+    def is_model_outdated(self) -> bool:
+        """索引是否由另一个 Embedding 模型建立；不同模型的向量不能互相比较"""
+        built = self._built_embedding_model
+        return bool(self._id_map and built and built != self._get_current_embedding_model())
+    
+    @_synchronized
+    def get_rebuild_reason(self) -> Optional[str]:
+        """需要重建索引的原因，不需要时返回 None"""
+        if self.is_model_outdated():
+            return f"模型已更换（{self._built_embedding_model} → {self._get_current_embedding_model()}）"
+        if self._id_map and self._built_chunking and self._built_chunking != self._get_current_chunking():
+            return "分块参数已修改"
+        return None
     
     def get_index_info(self) -> dict:
         """获取索引信息"""

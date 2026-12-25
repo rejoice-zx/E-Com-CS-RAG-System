@@ -13,13 +13,19 @@ import os
 
 from qfluentwidgets import (
     CardWidget, BodyLabel, TitleLabel, SubtitleLabel,
-    PushButton, PrimaryPushButton, TransparentPushButton,
+    PushButton, PrimaryPushButton, TransparentPushButton, TransparentTogglePushButton,
     ComboBox, InfoBar, InfoBarPosition, FluentIcon,
     MessageBox
 )
 
 from core.shared_data import KnowledgeStore
-from core.conversation import ConversationManager
+from core.conversation import ConversationManager, Conversation, split_human_reply
+from ui.elided_label import ElidedLabel
+from ui.notice import show_saved
+from ui.markdown_renderer import set_markdown
+
+# 平均置信度低于此值的会话归为"低置信度"，与 RAG 追溯面板的分级一致
+LOW_CONFIDENCE = 0.4
 
 
 class ConversationSessionItem(CardWidget):
@@ -87,16 +93,16 @@ class ConversationSessionItem(CardWidget):
             self.delete_btn.mousePressEvent = lambda e: self.delete_clicked.emit(self.conv_id)
             top.addWidget(self.delete_btn)
         
-        time_label = BodyLabel(conv_data.get("timestamp", ""))
+        timestamp = conv_data.get("timestamp", "")
+        time_label = BodyLabel(timestamp[5:16])  # 月-日 时:分
+        time_label.setToolTip(timestamp)
         time_label.setStyleSheet("color: gray; font-size: 11px;")
         top.addWidget(time_label)
         
         layout.addLayout(top)
         
         # 对话标题/第一条消息预览
-        title = conv_data.get("title", "新对话")
-        title_text = title[:25] + "..." if len(title) > 25 else title
-        title_label = BodyLabel(f"📋 {title_text}")
+        title_label = ElidedLabel(f"📋 {conv_data.get('title', '新对话')}")
         title_label.setStyleSheet("font-weight: bold;")
         layout.addWidget(title_label)
         
@@ -116,15 +122,17 @@ class SessionListPanel(QFrame):
     """会话列表面板 - 按对话分组"""
     
     session_selected = Signal(object)
-    session_deleted = Signal(str)
     sessions_reloaded = Signal()
+    
+    PAGE_SIZE = 50  # 列表每次显示的数量
     
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedWidth(300)
-        self.setStyleSheet("QFrame { border-right: 1px solid rgba(0,0,0,0.1); }")
+        self.setStyleSheet("SessionListPanel { background-color: transparent; border-right: 1px solid rgba(0,0,0,0.1); }")
         
         self.conv_manager = ConversationManager()
+        self._visible_count = self.PAGE_SIZE
         self._fs_watcher = QFileSystemWatcher(self)
         self._refresh_debounce = QTimer(self)
         self._refresh_debounce.setSingleShot(True)
@@ -138,7 +146,7 @@ class SessionListPanel(QFrame):
         layout.addWidget(title)
         
         self.filter_combo = ComboBox()
-        self.filter_combo.addItems(["全部", "进行中", "待处理", "低置信度", "转人工", "已解决"])
+        self.filter_combo.addItems(["全部", "进行中", "低置信度", "待处理", "转人工", "已解决"])
         self.filter_combo.currentTextChanged.connect(self._filter_changed)
         layout.addWidget(self.filter_combo)
         
@@ -160,30 +168,14 @@ class SessionListPanel(QFrame):
         self.refresh()
 
     def _setup_fs_watch(self):
-        data_dir = self.conv_manager._get_data_dir()
-        if data_dir and os.path.isdir(data_dir):
-            self._fs_watcher.addPath(data_dir)
-        self._reset_watch_files()
+        # 每次保存都会替换文件，监听目录即可发现变化
+        self._fs_watcher.addPath(self.conv_manager.data_dir)
         self._fs_watcher.directoryChanged.connect(self._on_conversations_changed)
-        self._fs_watcher.fileChanged.connect(self._on_conversations_changed)
-
-    def _reset_watch_files(self):
-        existing = set(self._fs_watcher.files())
-        if existing:
-            self._fs_watcher.removePaths(list(existing))
-
-        data_dir = self.conv_manager._get_data_dir()
-        if not data_dir or not os.path.isdir(data_dir):
-            return
-
-        for filename in os.listdir(data_dir):
-            if filename.endswith(".json"):
-                filepath = os.path.join(data_dir, filename)
-                if os.path.isfile(filepath):
-                    self._fs_watcher.addPath(filepath)
 
     def _on_conversations_changed(self, _path: str):
-        self._refresh_debounce.start(120)
+        # 页面不可见时不刷新，切换回来会重新加载
+        if self.isVisible():
+            self._refresh_debounce.start(120)
     
     def _load_sessions(self):
         """加载会话数据 - 从对话历史中获取"""
@@ -192,14 +184,15 @@ class SessionListPanel(QFrame):
         # 从对话管理器获取所有对话
         convs = self.conv_manager.get_all_conversations()
         
+        legacy_statuses = self._load_legacy_statuses()
         for conv in convs:
-            built = self._build_session_data(conv)
+            built = self._build_session_data(conv, legacy_statuses)
             if built:
                 self.session_data.append(built)
         
         self._refresh_list()
 
-    def _build_session_data(self, conv):
+    def _build_session_data(self, conv, legacy_statuses: dict):
         if not getattr(conv, "messages", None):
             return None
 
@@ -213,13 +206,18 @@ class SessionListPanel(QFrame):
         else:
             confidence = 0.5
 
-        from core.conversation import Conversation as ConvClass
-        if conv.status == ConvClass.STATUS_PENDING_HUMAN or conv.status == ConvClass.STATUS_HUMAN_HANDLING:
+        if conv.status == Conversation.STATUS_PENDING_HUMAN:
+            status = "待处理"
+        elif conv.status == Conversation.STATUS_HUMAN_HANDLING:
             status = "转人工"
-        elif conv.status == ConvClass.STATUS_HUMAN_CLOSED:
+        elif conv.status in (Conversation.STATUS_HUMAN_CLOSED, Conversation.STATUS_RESOLVED):
             status = "已解决"
+        elif legacy_statuses.get(conv.id) == "已解决":
+            status = "已解决"
+        elif confidence < LOW_CONFIDENCE:
+            status = "低置信度"
         else:
-            status = self._load_session_status(conv.id)
+            status = "进行中"
 
         return {
             "id": conv.id,
@@ -228,57 +226,47 @@ class SessionListPanel(QFrame):
             "timestamp": conv.updated_at,
             "confidence": confidence,
             "status": status,
+            "feedback": conv.feedback,
         }
     
-    def _load_session_status(self, conv_id: str) -> str:
-        """加载会话状态（从session_status.json，作为降级方案）"""
-        status_file = self._get_status_file()
-        if os.path.exists(status_file):
-            try:
-                with open(status_file, 'r', encoding='utf-8') as f:
-                    statuses = json.load(f)
-                    return statuses.get(conv_id, "进行中")
-            except:
-                pass
-        return "进行中"
-    
-    def _save_session_status(self, conv_id: str, status: str):
-        """保存会话状态"""
-        status_file = self._get_status_file()
-        statuses = {}
-        if os.path.exists(status_file):
-            try:
-                with open(status_file, 'r', encoding='utf-8') as f:
-                    statuses = json.load(f)
-            except:
-                pass
-        
-        statuses[conv_id] = status
-        
-        os.makedirs(os.path.dirname(status_file), exist_ok=True)
-        with open(status_file, 'w', encoding='utf-8') as f:
-            json.dump(statuses, f, ensure_ascii=False, indent=2)
-    
-    def _get_status_file(self) -> str:
-        """获取状态文件路径"""
+    def _load_legacy_statuses(self) -> dict:
+        """读取旧版本保存在 session_status.json 里的状态，只用于兼容以前的"已解决"标记"""
         base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        return os.path.join(base_dir, "data", "session_status.json")
+        status_file = os.path.join(base_dir, "data", "session_status.json")
+        try:
+            with open(status_file, 'r', encoding='utf-8') as f:
+                statuses = json.load(f)
+            return statuses if isinstance(statuses, dict) else {}
+        except (OSError, ValueError):
+            return {}
     
-    def _filter_changed(self, filter_text: str):
-        self._refresh_list(filter_text)
+    def _filter_changed(self, _filter_text: str):
+        self._visible_count = self.PAGE_SIZE
+        self._refresh_list()
     
-    def _refresh_list(self, filter_text: str = "全部"):
+    def _show_more(self):
+        self._visible_count += self.PAGE_SIZE
+        self._refresh_list()
+    
+    def _refresh_list(self):
+        filter_text = self.filter_combo.currentText()
         while self.list_layout.count() > 0:
             item = self.list_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
         
-        for data in self.session_data:
-            if filter_text == "全部" or data.get("status") == filter_text:
-                item = ConversationSessionItem(data)
-                item.item_clicked.connect(self._on_item_clicked)
-                item.delete_clicked.connect(self._on_delete_clicked)
-                self.list_layout.addWidget(item)
+        matched = [d for d in self.session_data if filter_text == "全部" or d.get("status") == filter_text]
+        for data in matched[:self._visible_count]:
+            item = ConversationSessionItem(data)
+            item.item_clicked.connect(self._on_item_clicked)
+            item.delete_clicked.connect(self._on_delete_clicked)
+            self.list_layout.addWidget(item)
+        
+        hidden = len(matched) - self._visible_count
+        if hidden > 0:
+            more_btn = TransparentPushButton(f"显示更早的会话（还有 {hidden} 个）")
+            more_btn.clicked.connect(self._show_more)
+            self.list_layout.addWidget(more_btn)
         
         self.list_layout.addStretch()
     
@@ -287,14 +275,15 @@ class SessionListPanel(QFrame):
     
     def _on_delete_clicked(self, conv_id: str):
         """删除会话"""
-        w = MessageBox("确认删除", "确定要删除这个会话记录吗？", self)
+        w = MessageBox("确认删除", "确定要删除这个会话吗？\n\n客户窗口里的这段历史对话也会一起删除，且无法恢复。", self.window())
         if w.exec():
-            # 从列表中移除
-            self.session_data = [s for s in self.session_data if s.get("id") != conv_id]
-            # 清理session_status.json中的记录
-            self._delete_session_status(conv_id)
-            self._refresh_list(self.filter_combo.currentText())
-            self.session_deleted.emit(conv_id)
+            try:
+                self.conv_manager.delete_conversation(conv_id)
+            except OSError as e:
+                InfoBar.error(title="删除失败", content=str(e), parent=self, position=InfoBarPosition.TOP)
+                return
+            finally:
+                self.refresh()
             InfoBar.success(
                 title="删除成功",
                 content="会话记录已删除",
@@ -302,49 +291,25 @@ class SessionListPanel(QFrame):
                 position=InfoBarPosition.TOP
             )
     
-    def _delete_session_status(self, conv_id: str):
-        """删除会话状态记录"""
-        status_file = self._get_status_file()
-        if os.path.exists(status_file):
-            try:
-                with open(status_file, 'r', encoding='utf-8') as f:
-                    statuses = json.load(f)
-                if conv_id in statuses:
-                    del statuses[conv_id]
-                    with open(status_file, 'w', encoding='utf-8') as f:
-                        json.dump(statuses, f, ensure_ascii=False, indent=2)
-            except Exception as e:
-                print(f"删除会话状态失败: {e}")
-    
-    def update_session_status(self, conv_id: str, status: str):
-        """更新会话状态"""
-        self._save_session_status(conv_id, status)
-        for data in self.session_data:
-            if data.get("id") == conv_id:
-                data["status"] = status
-                break
-        self._refresh_list(self.filter_combo.currentText())
-    
     def refresh(self):
         """刷新列表"""
-        self.conv_manager._load_conversations()
-        self._reset_watch_files()
+        self.conv_manager.load_conversations()
         self._load_sessions()
         self.sessions_reloaded.emit()
 
     def get_conv_data(self, conv_id: str) -> dict | None:
-        self.conv_manager._load_conversations()
-        conv = self.conv_manager.get_conversation(conv_id)
-        return self._build_session_data(conv) if conv else None
+        """获取已加载的会话数据"""
+        return next((data for data in self.session_data if data["id"] == conv_id), None)
 
 
 class ConversationPanel(QFrame):
     """对话窗口面板 - 显示完整对话"""
     
-    status_changed = Signal(str, str)
+    conversation_changed = Signal()
     
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.conv_manager = ConversationManager()
         self.current_conv = None
         
         layout = QVBoxLayout(self)
@@ -380,21 +345,42 @@ class ConversationPanel(QFrame):
         
         btn_layout.addStretch()
         
-        self.like_btn = TransparentPushButton("👍")
-        self.like_btn.setFixedSize(40, 40)
-        self.like_btn.clicked.connect(lambda: self._set_feedback("👍"))
+        self.like_btn = TransparentTogglePushButton("👍")
+        self.like_btn.setFixedSize(48, 40)
+        self.like_btn.setToolTip("回答有帮助，再点一次取消")
+        self.like_btn.clicked.connect(lambda: self._set_feedback("like"))
         btn_layout.addWidget(self.like_btn)
         
-        self.dislike_btn = TransparentPushButton("👎")
-        self.dislike_btn.setFixedSize(40, 40)
-        self.dislike_btn.clicked.connect(lambda: self._set_feedback("👎"))
+        self.dislike_btn = TransparentTogglePushButton("👎")
+        self.dislike_btn.setFixedSize(48, 40)
+        self.dislike_btn.setToolTip("回答需要改进，再点一次取消")
+        self.dislike_btn.clicked.connect(lambda: self._set_feedback("dislike"))
         btn_layout.addWidget(self.dislike_btn)
         
         layout.addLayout(btn_layout)
+        self._update_buttons()
     
-    def load_conversation(self, conv_data: dict):
+    def _update_buttons(self):
+        """按钮状态跟随当前会话"""
+        has_conv = self.current_conv is not None
+        status = self.current_conv.get("status") if has_conv else None
+        feedback = self.current_conv.get("feedback") if has_conv else None
+        self.resolve_btn.setEnabled(has_conv and status != "已解决")
+        self.transfer_btn.setEnabled(has_conv and status not in ("待处理", "转人工"))
+        self.like_btn.setEnabled(has_conv)
+        self.dislike_btn.setEnabled(has_conv)
+        self.like_btn.setChecked(feedback == "like")
+        self.dislike_btn.setChecked(feedback == "dislike")
+    
+    def clear(self):
+        """清空详情（会话被删除时）"""
+        self.load_conversation(None)
+    
+    def load_conversation(self, conv_data: dict | None):
         """加载完整对话"""
         self.current_conv = conv_data
+        self._update_buttons()
+        conv_data = conv_data or {}
         
         while self.content_layout.count() > 0:
             item = self.content_layout.takeAt(0)
@@ -415,8 +401,9 @@ class ConversationPanel(QFrame):
                 label_color = "#1890ff"
             else:
                 card.setStyleSheet("CardWidget { background-color: #f6ffed; border-radius: 8px; }")
-                label_text = "🤖 AI客服"
-                label_color = "#52c41a"
+                is_human, content = split_human_reply(content)
+                label_text = "👨‍💼 人工客服" if is_human else "🤖 AI客服"
+                label_color = "#722ed1" if is_human else "#52c41a"
             
             card_layout = QVBoxLayout(card)
             card_layout.setContentsMargins(12, 10, 12, 10)
@@ -425,63 +412,64 @@ class ConversationPanel(QFrame):
             role_label.setStyleSheet(f"font-weight: bold; color: {label_color};")
             card_layout.addWidget(role_label)
             
-            content_label = BodyLabel(content)
-            content_label.setWordWrap(True)
+            content_label = BodyLabel()
+            if role == "user":
+                content_label.setTextFormat(Qt.PlainText)
+                content_label.setWordWrap(True)
+                content_label.setText(content)
+            else:
+                set_markdown(content_label, content)
             card_layout.addWidget(content_label)
             
             self.content_layout.addWidget(card)
         
         self.content_layout.addStretch()
     
+    def _update_current(self, change) -> bool:
+        """读取最新的会话，修改后保存；会话已被删除时提示并返回 False"""
+        if not self.current_conv:
+            return False
+        try:
+            conv = self.conv_manager.update_conversation(self.current_conv.get("id"), change)
+        except RuntimeError as e:
+            InfoBar.error(title="操作失败", content=str(e), parent=self, position=InfoBarPosition.TOP)
+            self._update_buttons()
+            return False
+        if not conv:
+            InfoBar.warning(
+                title="操作失败",
+                content="该会话已不存在",
+                parent=self,
+                position=InfoBarPosition.TOP
+            )
+        self.conversation_changed.emit()
+        return conv is not None
+    
     def _mark_resolved(self):
-        if self.current_conv:
-            conv_id = self.current_conv.get("id")
+        if self._update_current(lambda conv: conv.mark_resolved()):
             InfoBar.success(
                 title="操作成功",
                 content="已标记为解决",
                 parent=self,
                 position=InfoBarPosition.TOP
             )
-            self.status_changed.emit(conv_id, "已解决")
     
     def _transfer_to_human(self):
         """转人工客服 - 实际转接功能"""
-        if not self.current_conv:
-            InfoBar.warning(
-                title="无法转接",
-                content="请先选择一个会话",
+        if self._update_current(lambda conv: conv.transfer_to_human()):
+            InfoBar.success(
+                title="转接成功",
+                content="已转接人工客服",
                 parent=self,
                 position=InfoBarPosition.TOP
             )
-            return
-        
-        conv_id = self.current_conv.get("id")
-        
-        # 获取对话并更新状态
-        from core.conversation import ConversationManager, Conversation
-        conv_manager = ConversationManager()
-        conv = conv_manager.get_conversation(conv_id)
-        
-        if conv:
-            conv.transfer_to_human()
-            conv.add_message("assistant", "📞 该对话已转接至人工客服，请稍候...")
-            conv_manager._save_conversation(conv)
-        
-        InfoBar.success(
-            title="转接成功",
-            content="已转接人工客服",
-            parent=self,
-            position=InfoBarPosition.TOP
-        )
-        self.status_changed.emit(conv_id, "转人工")
     
     def _set_feedback(self, feedback: str):
-        InfoBar.success(
-            title="感谢反馈",
-            content=f"已记录您的反馈 {feedback}",
-            parent=self,
-            position=InfoBarPosition.TOP
-        )
+        """保存评价，重复点击则取消"""
+        def change(conv):
+            conv.feedback = None if conv.feedback == feedback else feedback
+        
+        self._update_current(change)
 
 
 class RAGTracePanel(QFrame):
@@ -490,7 +478,7 @@ class RAGTracePanel(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedWidth(320)
-        self.setStyleSheet("QFrame { border-left: 1px solid rgba(0,0,0,0.1); }")
+        self.setStyleSheet("RAGTracePanel { background-color: transparent; border-left: 1px solid rgba(0,0,0,0.1); }")
         
         self.knowledge_store = KnowledgeStore()
         self.current_messages = []  # 存储当前对话的用户消息
@@ -527,8 +515,8 @@ class RAGTracePanel(QFrame):
         self.edit_kb_btn.clicked.connect(self._edit_knowledge)
         layout.addWidget(self.edit_kb_btn)
     
-    def load_trace(self, conv_data: dict):
-        """加载对话的RAG追溯 - 填充消息选择器"""
+    def load_trace(self, conv_data: dict, index: int = 0):
+        """加载对话的RAG追溯 - 填充消息选择器，并选中第 index 个问题"""
         self._clear_content()
         self.msg_selector.clear()
         self.current_messages = []
@@ -573,11 +561,9 @@ class RAGTracePanel(QFrame):
             display_text = f"Q{i+1}: {content[:25]}..." if len(content) > 25 else f"Q{i+1}: {content}"
             self.msg_selector.addItem(display_text)
         
-        # 默认选择第一条
-        if parsed:
-            self.msg_selector.setCurrentIndex(0)
-            first = parsed[0]
-            self._show_trace_for_query(first.get("query", ""), first.get("trace"))
+        index = index if 0 <= index < len(parsed) else 0
+        self.msg_selector.setCurrentIndex(index)
+        self._show_trace_for_query(parsed[index].get("query", ""), parsed[index].get("trace"))
     
     def _on_message_selected(self, index: int):
         """当选择消息改变时显示对应的追溯"""
@@ -614,11 +600,8 @@ class RAGTracePanel(QFrame):
             )
             
             # ② Retriever
-            from core.config import Config
-            config = Config()
-            top_k = config.get("retrieval_top_k", 5)
-            threshold = config.get("similarity_threshold", 0.4)
-            
+            top_k = trace_data.get("top_k", "未记录")
+            threshold = trace_data.get("threshold", "未记录")
             retriever_text = f"TopK: {top_k}  相似度阈值: {threshold}\n检索方式: {trace_data.get('search_method', '')}\n\n"
             
             retrieved_items = trace_data.get("retrieved_items") or []
@@ -657,9 +640,12 @@ class RAGTracePanel(QFrame):
             
             # ⑤ 最终提示词（可折叠，默认关闭）
             final_prompt = str(trace_data.get("final_prompt", "") or "")
+            llm_error = trace_data.get("llm_error")
+            if llm_error:
+                self._add_section("⚠️ 模型没有生成回复", str(llm_error))
             if final_prompt:
                 self._add_collapsible_section(
-                    "⑤ Final Prompt（发送给LLM）", 
+                    "⑤ Final Prompt（未得到回复）" if llm_error else "⑤ Final Prompt（发送给LLM）", 
                     final_prompt,
                     collapsed=True
                 )
@@ -833,34 +819,22 @@ class RAGTracePanel(QFrame):
         if result:
             data = dialog.get_data()
             try:
-                self.knowledge_store.update_item(
+                ok = self.knowledge_store.update_item(
                     knowledge_item.id,
                     question=data["question"],
                     answer=data["answer"],
                     keywords=data["keywords"],
                     category=data["category"]
                 )
-                index_error = getattr(self.knowledge_store, "last_vector_index_error", None)
-                if isinstance(index_error, dict) and index_error.get("type") == "dimension_mismatch":
-                    InfoBar.success(
-                        title="编辑成功",
-                        content="知识条目已更新（向量索引未更新）",
-                        parent=self,
-                        position=InfoBarPosition.TOP
-                    )
+                if not ok:
                     InfoBar.warning(
-                        title="需要重建索引",
-                        content="检测到Embedding维度变化，请在知识库页面点击“重建向量索引”",
+                        title="编辑失败",
+                        content="对应知识条目已被删除",
                         parent=self,
                         position=InfoBarPosition.TOP
                     )
-                else:
-                    InfoBar.success(
-                        title="编辑成功",
-                        content=f"知识条目已更新",
-                        parent=self,
-                        position=InfoBarPosition.TOP
-                    )
+                    return
+                show_saved(self.window(), "知识条目已更新", self.knowledge_store.last_index_warning)
                 
                 # 刷新当前追溯显示
                 if self.current_messages and self.msg_selector.currentIndex() >= 0:
@@ -899,7 +873,7 @@ class WorkbenchInterface(QWidget):
         layout.addWidget(self.session_panel)
         
         self.conv_panel = ConversationPanel()
-        self.conv_panel.status_changed.connect(self._on_status_changed)
+        self.conv_panel.conversation_changed.connect(self.session_panel.refresh)
         layout.addWidget(self.conv_panel, 1)
         
         self.trace_panel = RAGTracePanel()
@@ -916,12 +890,15 @@ class WorkbenchInterface(QWidget):
         latest = self.session_panel.get_conv_data(self._current_conv_id)
         if not latest:
             self._current_conv_id = None
+            self.conv_panel.clear()
+            self.trace_panel.load_trace({})
+            return
+        if latest == self.conv_panel.current_conv:
+            # 内容没变就不重建，避免打断正在查看的位置
+            self.conv_panel._update_buttons()
             return
         self.conv_panel.load_conversation(latest)
-        self.trace_panel.load_trace(latest)
-
-    def _on_status_changed(self, conv_id: str, new_status: str):
-        self.session_panel.update_session_status(conv_id, new_status)
+        self.trace_panel.load_trace(latest, self.trace_panel.msg_selector.currentIndex())
     
     def showEvent(self, event):
         """显示时刷新数据"""
