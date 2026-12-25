@@ -12,7 +12,7 @@ Embedding模块 - 调用硅基流动API进行文本向量化
 import time
 import requests
 import logging
-from typing import List, Optional, Tuple
+from typing import List, Optional
 from requests.exceptions import RequestException, Timeout, ConnectionError
 from core.config import Config
 from core.rate_limiter import RateLimiter
@@ -21,6 +21,14 @@ from core.api_client import exponential_backoff  # 复用api_client中的函数
 
 
 logger = logging.getLogger(__name__)
+
+
+class EmbeddingError(Exception):
+    """向量化失败"""
+    
+    def __init__(self, message: str, retryable: bool = False):
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class EmbeddingClient:
@@ -49,6 +57,7 @@ class EmbeddingClient:
         self._rate_limiter = RateLimiter()
         self._perf_monitor = PerformanceMonitor()
         self._dimension = 1024  # bge-large-zh-v1.5 维度
+        self.last_error = ""  # 最近一次向量化失败的原因，成功后清空
         
         # 重试配置
         self._max_retries = 3
@@ -92,9 +101,9 @@ class EmbeddingClient:
         if not texts:
             return []
         
-        api_key = self.config.get("api_key", "")
-        if not api_key:
-            logger.warning("未配置API密钥，无法进行向量化")
+        reason = self.unavailable_reason()
+        if reason:
+            logger.warning("无法进行向量化：%s", reason)
             return None
         
         # API最大批次大小
@@ -141,39 +150,31 @@ class EmbeddingClient:
         return all_embeddings
     
     def _embed_batch_with_retry(self, texts: List[str]) -> Optional[List[List[float]]]:
-        """带重试的批量向量化"""
-        last_error = None
-        
+        """带重试的批量向量化，密钥无效等重试也没用的错误直接放弃"""
         for attempt in range(self._max_retries):
             try:
                 # 限流检查
                 if not self._rate_limiter.acquire_embedding(len(texts), timeout=60.0):
-                    logger.warning("Embedding API限流：请求过于频繁")
-                    if attempt < self._max_retries - 1:
-                        time.sleep(exponential_backoff(attempt, self._base_delay))
-                        continue
-                    return None
-                
+                    raise EmbeddingError("请求过于频繁", retryable=True)
                 result = self._embed_batch(texts)
-                if result is not None:
-                    return result
-                    
-            except Exception as e:
-                last_error = e
+                self.last_error = ""
+                return result
+            except EmbeddingError as e:
+                self.last_error = str(e)
                 logger.warning("Embedding批次处理失败（尝试 %d/%d）: %s", 
-                             attempt + 1, self._max_retries, str(e))
+                             attempt + 1, self._max_retries, e)
+                if not e.retryable:
+                    break
             
             # 重试前等待
             if attempt < self._max_retries - 1:
                 delay = exponential_backoff(attempt, self._base_delay)
                 time.sleep(delay)
         
-        if last_error:
-            logger.error("Embedding批次处理最终失败: %s", str(last_error))
         return None
     
-    def _embed_batch(self, texts: List[str]) -> Optional[List[List[float]]]:
-        """处理单个批次的embedding（细化异常处理）"""
+    def _embed_batch(self, texts: List[str]) -> List[List[float]]:
+        """处理单个批次的embedding，失败时抛出 EmbeddingError"""
         import time as time_module
         start_time = time_module.perf_counter()
         success = False
@@ -200,38 +201,36 @@ class EmbeddingClient:
             if response.status_code == 200:
                 result = response.json()
                 embeddings = [item["embedding"] for item in result["data"]]
-                if embeddings and len(embeddings) > 0:
-                    self._dimension = len(embeddings[0])
+                if len(embeddings) != len(texts):
+                    raise EmbeddingError("返回的向量数量不对")
+                self._dimension = len(embeddings[0])
                 success = True
                 return embeddings
             
-            elif response.status_code == 401:
-                logger.error("Embedding API密钥无效")
-                return None
+            elif response.status_code in (401, 403):
+                raise EmbeddingError("API 密钥无效或没有权限")
             
             elif response.status_code == 429:
-                logger.warning("Embedding API限流，稍后重试")
-                raise Exception("API限流")
+                raise EmbeddingError("请求过于频繁", retryable=True)
             
             elif response.status_code >= 500:
-                logger.warning("Embedding API服务器错误: %s", response.status_code)
-                raise Exception(f"服务器错误 {response.status_code}")
+                raise EmbeddingError(f"服务器错误（{response.status_code}）", retryable=True)
             
             else:
                 logger.warning("Embedding API调用失败: %s - %s", response.status_code, response.text)
-                return None
+                raise EmbeddingError(f"接口返回错误（{response.status_code}）")
                 
-        except Timeout:
-            logger.warning("Embedding API调用超时")
-            raise Exception("请求超时")
+        except Timeout as e:
+            raise EmbeddingError("请求超时", retryable=True) from e
         
-        except ConnectionError:
-            logger.warning("Embedding API网络连接失败")
-            raise Exception("网络连接失败")
+        except ConnectionError as e:
+            raise EmbeddingError("网络连接失败", retryable=True) from e
         
         except RequestException as e:
-            logger.warning("Embedding API网络错误: %s", str(e))
-            raise Exception(f"网络错误: {str(e)}")
+            raise EmbeddingError("网络错误", retryable=True) from e
+        
+        except (ValueError, KeyError, TypeError) as e:
+            raise EmbeddingError("返回的数据格式不对") from e
         
         finally:
             # 记录性能指标
@@ -241,7 +240,15 @@ class EmbeddingClient:
                 "model": model
             })
     
+    def unavailable_reason(self) -> Optional[str]:
+        """不能使用向量化的原因，可用时返回 None"""
+        if not self.config.get("api_key", ""):
+            return "未配置 API 密钥"
+        # 没有自定义地址时请求会发到硅基流动，不能带上其他服务商的密钥
+        if self.config.get("llm_provider", "siliconflow") != "siliconflow" and not self.config.get("api_base_url", ""):
+            return "当前服务商不支持知识库使用的向量模型"
+        return None
+    
     def is_available(self) -> bool:
         """检查Embedding服务是否可用"""
-        api_key = self.config.get("api_key", "")
-        return bool(api_key)
+        return self.unavailable_reason() is None

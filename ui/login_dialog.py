@@ -9,6 +9,7 @@ import base64
 import secrets
 import time
 import logging
+from datetime import datetime
 
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QWidget, QStackedWidget
@@ -31,14 +32,21 @@ except ImportError as e:
     CRYPTO_AVAILABLE = False
     logging.warning(f"cryptography库导入失败: {e}")
 
+from core.file_lock import atomic_write_json, update_json
+
 logger = logging.getLogger(__name__)
 
 
+class AccountError(Exception):
+    """账号操作失败，消息可直接显示给用户"""
+
+
 class AuthManager:
-    """用户认证管理器"""
+    """用户认证与账号管理器，账号文件的读写都在这里"""
     
     def __init__(self):
         self._users_file = self._get_users_file()
+        self._pending_file = os.path.join(os.path.dirname(self._users_file), "pending_registrations.json")
         self._failed_attempts = {}
         self._lock_until = {}
         self._ensure_default_admin()
@@ -61,8 +69,7 @@ class AuthManager:
                     "must_change_password": True
                 }
             }
-            with open(self._users_file, 'w', encoding='utf-8') as f:
-                json.dump(default_users, f, ensure_ascii=False, indent=2)
+            atomic_write_json(self._users_file, default_users)
 
     def _make_password_record(self, password: str, iterations: int = 150_000) -> dict:
         """使用PBKDF2创建密码记录"""
@@ -164,19 +171,107 @@ class AuthManager:
         self._failed_attempts.pop(username, None)
         self._lock_until.pop(username, None)
     
-    def _load_users(self) -> dict:
-        """加载用户数据"""
+    @staticmethod
+    def _read(filepath: str) -> dict:
+        """读取账号文件，读取失败时抛出 AccountError，避免当成空数据覆盖回去"""
         try:
-            with open(self._users_file, 'r', encoding='utf-8') as f:
+            with open(filepath, 'r', encoding='utf-8') as f:
                 return json.load(f)
-        except:
+        except FileNotFoundError:
             return {}
+        except (OSError, ValueError) as e:
+            logger.exception("读取账号数据失败")
+            raise AccountError("账号数据读取失败") from e
     
-    def _save_users(self, users: dict):
-        """保存用户数据"""
-        os.makedirs(os.path.dirname(self._users_file), exist_ok=True)
-        with open(self._users_file, 'w', encoding='utf-8') as f:
-            json.dump(users, f, ensure_ascii=False, indent=2)
+    @staticmethod
+    def _update(filepath: str, change):
+        """修改账号文件，change 里抛出 AccountError 时不写入"""
+        try:
+            return update_json(filepath, change)
+        except (OSError, ValueError) as e:
+            logger.exception("保存账号数据失败")
+            raise AccountError("账号数据保存失败，请稍后重试") from e
+    
+    def get_users(self) -> dict:
+        """获取全部用户"""
+        return self._read(self._users_file)
+    
+    def get_pending(self) -> dict:
+        """获取待审核的注册申请"""
+        return self._read(self._pending_file)
+    
+    @staticmethod
+    def _insert_user(users: dict, username: str, password_record: dict, role: str):
+        if username in users:
+            raise AccountError("用户名已存在")
+        users[username] = {
+            "password": password_record,
+            "role": role,
+            "name": username,
+            "is_active": True,
+            "created_at": datetime.now().isoformat()
+        }
+    
+    def add_user(self, username: str, password: str, role: str):
+        """添加用户"""
+        if not username or not password:
+            raise AccountError("请填写用户名和密码")
+        if len(username) < 3:
+            raise AccountError("用户名至少3个字符")
+        if len(password) < 8:
+            raise AccountError("密码至少8个字符")
+        record = self._make_password_record(password)
+        self._update(self._users_file, lambda users: self._insert_user(users, username, record, role))
+    
+    @staticmethod
+    def _check_removable(users: dict, username: str, operator: str):
+        """删除或禁用前检查：不能操作自己，且至少保留一个可用的管理员"""
+        if username not in users:
+            raise AccountError("用户不存在")
+        if username == operator:
+            raise AccountError("不能删除或禁用当前登录的账号")
+        others = [u for name, u in users.items() if name != username]
+        if not any(u.get("role") == "admin" and u.get("is_active", True) for u in others):
+            raise AccountError("至少要保留一个可用的管理员")
+    
+    def delete_user(self, username: str, operator: str):
+        """删除用户，operator 为当前登录的用户名"""
+        if username == "admin":
+            raise AccountError("不能删除默认管理员账户")
+        
+        def change(users):
+            self._check_removable(users, username, operator)
+            del users[username]
+        
+        self._update(self._users_file, change)
+    
+    def set_user_active(self, username: str, active: bool, operator: str):
+        """启用或禁用用户，operator 为当前登录的用户名"""
+        def change(users):
+            if not active:
+                self._check_removable(users, username, operator)
+            elif username not in users:
+                raise AccountError("用户不存在")
+            users[username]["is_active"] = active
+        
+        self._update(self._users_file, change)
+    
+    def approve_registration(self, username: str):
+        """批准注册申请，已有同名账号时拒绝，避免覆盖"""
+        def approve(pending):
+            if username not in pending:
+                raise AccountError("申请不存在")
+            data = pending[username]
+            self._update(self._users_file, lambda users: self._insert_user(
+                users, username, data.get("password"), data.get("role", "cs")
+            ))
+            del pending[username]
+        
+        self._update(self._pending_file, approve)
+    
+    def reject_registration(self, username: str):
+        """拒绝注册申请"""
+        self._update(self._pending_file, lambda pending: pending.pop(username, None))
     
     def login(self, username: str, password: str) -> tuple:
         """登录验证
@@ -189,7 +284,10 @@ class AuthManager:
         if locked:
             return False, f"登录失败次数过多，请 {seconds}s 后重试", False, ""
         
-        users = self._load_users()
+        try:
+            users = self.get_users()
+        except AccountError as e:
+            return False, str(e), False, ""
         if username not in users:
             self._mark_failed(username)
             return False, "用户名不存在", False, ""
@@ -210,6 +308,9 @@ class AuthManager:
             return False, "密码错误", False, ""
 
         self._clear_failed(username)
+        
+        if not user.get("is_active", True):
+            return False, "账号已被禁用，请联系管理员", False, ""
 
         require_change = bool(user.get("must_change_password")) or self._is_weak_password(username, password)
         if username == "admin" and password == "admin123":
@@ -234,32 +335,24 @@ class AuthManager:
         if password != confirm_password:
             return False, "两次密码不一致"
         
-        users = self._load_users()
-        if username in users:
-            return False, "用户名已存在"
+        record = self._make_password_record(password)
         
-        # 检查是否已有待审核申请
-        pending_file = os.path.join(os.path.dirname(self._users_file), "pending_registrations.json")
+        def apply(pending):
+            if username in pending:
+                raise AccountError("该用户名已有待审核的注册申请")
+            pending[username] = {
+                "password": record,
+                "role": role,
+                "name": username,
+                "apply_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            }
+        
         try:
-            with open(pending_file, 'r', encoding='utf-8') as f:
-                pending = json.load(f)
-        except:
-            pending = {}
-        
-        if username in pending:
-            return False, "该用户名已有待审核的注册申请"
-        
-        # 添加到待审核列表
-        from datetime import datetime
-        pending[username] = {
-            "password": self._make_password_record(password),
-            "role": role,
-            "name": username,
-            "apply_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        }
-        
-        with open(pending_file, 'w', encoding='utf-8') as f:
-            json.dump(pending, f, ensure_ascii=False, indent=2)
+            if username in self.get_users():
+                return False, "用户名已存在"
+            self._update(self._pending_file, apply)
+        except AccountError as e:
+            return False, str(e)
         
         return True, "注册申请已提交，请等待管理员审核"
 
@@ -273,27 +366,26 @@ class AuthManager:
         if self._is_weak_password(username, new_password):
             return False, "新密码过弱，请设置更复杂的密码"
 
-        users = self._load_users()
-        if username not in users:
-            return False, "用户不存在"
+        new_record = self._make_password_record(new_password)
 
-        user = users.get(username, {})
+        def change(users):
+            user = users.get(username)
+            if user is None:
+                raise AccountError("用户不存在")
+            # 只验证PBKDF2格式
+            record = user.get("password")
+            if not record or not isinstance(record, dict):
+                raise AccountError("密码格式过时，请联系管理员重置")
+            if not self._verify_password_record(old_password, record):
+                raise AccountError("原密码不正确")
+            user["password"] = new_record
+            user.pop("password_hash", None)  # 清理可能残留的旧字段
+            user["must_change_password"] = False
 
-        # 只验证PBKDF2格式
-        record = user.get("password")
-        if not record or not isinstance(record, dict):
-            return False, "密码格式过时，请联系管理员重置"
-
-        ok = self._verify_password_record(old_password, record)
-
-        if not ok:
-            return False, "原密码不正确"
-
-        user["password"] = self._make_password_record(new_password)
-        user.pop("password_hash", None)  # 清理可能残留的旧字段
-        user["must_change_password"] = False
-        users[username] = user
-        self._save_users(users)
+        try:
+            self._update(self._users_file, change)
+        except AccountError as e:
+            return False, str(e)
         return True, "密码修改成功"
 
 

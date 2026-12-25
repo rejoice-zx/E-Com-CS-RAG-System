@@ -154,8 +154,8 @@ class Config:
             "context_max_chars": 4000
         }
     
-    def _save_config(self) -> None:
-        """保存配置（带文件锁）"""
+    def _save_config(self) -> bool:
+        """保存配置（带文件锁），返回是否写入成功"""
         config_path = self._get_config_path()
         try:
             from core.file_lock import FileLock, atomic_write_json
@@ -167,10 +167,11 @@ class Config:
                 # 排除敏感字段
                 to_save = {k: v for k, v in cfg.items() if k not in ["api_key", "api_key_protected"]}
                 atomic_write_json(config_path, to_save)
-        except TimeoutError:
-            logger.error("保存配置失败：无法获取文件锁")
-        except IOError as e:
+            return True
+        except OSError:
+            # 含获取文件锁超时
             logger.exception("保存配置失败")
+            return False
     
     def _encrypt_secret(self, secret: str) -> Optional[str]:
         """加密密钥（跨平台）"""
@@ -309,19 +310,26 @@ class Config:
 
     
     def _get_env_override(self, key: str) -> Optional[str]:
-        env_map = {
-            "api_key": ["RAGPROJECT_API_KEY", "SILICONFLOW_API_KEY", "OPENAI_API_KEY"],
-            "api_base_url": ["RAGPROJECT_API_BASE_URL", "SILICONFLOW_API_BASE_URL", "OPENAI_BASE_URL"],
+        common = {"api_key": "RAGPROJECT_API_KEY", "api_base_url": "RAGPROJECT_API_BASE_URL"}
+        if key not in common:
+            return None
+        value = os.environ.get(common[key], "").strip()
+        return value or self._get_provider_env(self._config.get("llm_provider", "siliconflow"), key)
+    
+    @staticmethod
+    def _get_provider_env(provider: str, key: str) -> Optional[str]:
+        """服务商专属的环境变量，只对该服务商生效，避免把密钥发给别的服务商"""
+        names = {
+            ("siliconflow", "api_key"): "SILICONFLOW_API_KEY",
+            ("siliconflow", "api_base_url"): "SILICONFLOW_API_BASE_URL",
+            ("openai", "api_key"): "OPENAI_API_KEY",
+            ("openai", "api_base_url"): "OPENAI_BASE_URL",
         }
-
-        for env_key in env_map.get(key, []):
-            val = os.environ.get(env_key)
-            if val is None:
-                continue
-            val = str(val).strip()
-            if val:
-                return val
-        return None
+        return os.environ.get(names.get((provider, key), ""), "").strip() or None
+    
+    def get_provider_env_key(self, provider: str) -> Optional[str]:
+        """该服务商专属环境变量里的密钥，没有设置时返回 None"""
+        return self._get_provider_env(provider, "api_key")
 
     def get(self, key: str, default: Any = None, include_env: bool = True) -> Any:
         """获取配置项"""
@@ -339,28 +347,9 @@ class Config:
         
         return self._config.get(key, default)
     
-    def set(self, key: str, value: Any) -> None:
-        """设置配置项"""
-        if key == "api_key":
-            val = "" if value is None else str(value).strip()
-            if isinstance(self._config, dict):
-                encrypted = self._encrypt_secret(val)
-                if encrypted is None:
-                    # 加密失败，使用环境变量
-                    if val:
-                        os.environ["RAGPROJECT_API_KEY"] = val
-                        logger.info("API密钥已保存到环境变量")
-                    else:
-                        os.environ.pop("RAGPROJECT_API_KEY", None)
-                    self._config["api_key_encrypted"] = ""
-                else:
-                    self._config["api_key_encrypted"] = encrypted
-                    self._apply_env_key(val)
-                self._save_config()
-            return
-        
-        self._config[key] = value
-        self._save_config()
+    def set(self, key: str, value: Any) -> bool:
+        """设置配置项，返回是否写入成功"""
+        return self.update({key: value})
     
     def _apply_env_key(self, value: str) -> None:
         """让界面里保存的密钥在本次运行中优先于外部环境变量"""
@@ -374,16 +363,16 @@ class Config:
         """获取所有配置"""
         return self._config.copy()
     
-    def update(self, settings: dict) -> None:
-        """批量更新配置"""
-        if isinstance(settings, dict) and "api_key" in settings:
-            val = settings.get("api_key")
-            val = "" if val is None else str(val).strip()
-            self.set("api_key", val)
-            settings = {k: v for k, v in settings.items() if k != "api_key"}
-        if isinstance(self._config, dict):
-            self._config.update(settings)
-        self._save_config()
+    def update(self, settings: dict) -> bool:
+        """批量更新配置，一次写入文件，返回是否写入成功（失败时修改只在本次运行有效）"""
+        settings = dict(settings)
+        if "api_key" in settings:
+            key = str(settings.pop("api_key") or "").strip()
+            # 无法加密时返回 None：不写入文件，只保留在环境变量里
+            settings["api_key_encrypted"] = self._encrypt_secret(key) or ""
+            self._apply_env_key(key)
+        self._config.update(settings)
+        return self._save_config()
     
     def enable_hot_reload(self, parent=None) -> bool:
         """启用配置热更新

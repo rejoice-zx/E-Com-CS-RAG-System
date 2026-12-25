@@ -8,7 +8,7 @@ import os
 import time
 import logging
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +121,22 @@ def remove_file(filepath: str):
         _retry_if_busy(lambda: os.remove(filepath))
     except FileNotFoundError:
         pass
+
+
+def update_json(filepath: str, change: Callable[[dict], Any]) -> Any:
+    """加锁读取 JSON 对象，交给 change 修改后写回；文件不存在时从空对象开始
+    
+    change 抛出异常或文件内容损坏时不写入。返回 change 的返回值。
+    """
+    with FileLock(filepath, timeout=5.0):
+        try:
+            with open(filepath, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            data = {}
+        result = change(data)
+        atomic_write_json(filepath, data)
+        return result
 
 
 def atomic_write_json(filepath: str, data: Any):

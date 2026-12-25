@@ -232,8 +232,9 @@ python run_admin.py
 
 为了避免密钥写入硬盘，建议在服务器 / 开发机上直接设置环境变量：
 
-- `RAGPROJECT_API_KEY`（或 `SILICONFLOW_API_KEY` / `OPENAI_API_KEY`）
-- `RAGPROJECT_API_BASE_URL`（或 `SILICONFLOW_API_BASE_URL` / `OPENAI_BASE_URL`）
+- `RAGPROJECT_API_KEY` / `RAGPROJECT_API_BASE_URL`：对任何服务商都生效，密钥要与设置里选的服务商对应
+- `SILICONFLOW_API_KEY` / `SILICONFLOW_API_BASE_URL`：仅在服务商为硅基流动时生效
+- `OPENAI_API_KEY` / `OPENAI_BASE_URL`：仅在服务商为 OpenAI 时生效
 
 环境变量存在时，`Config().get("api_key")` / `get("api_base_url")` 会优先读取环境变量。
 
@@ -330,7 +331,8 @@ python main.py
   - `cs`：客服，仅能访问与客服工作相关的页面
 - 不同角色看到的菜单项不同，例如：
   - `admin` 能看到知识库管理、商品管理、日志、性能、统计等
-  - `cs` 只看到人工客服和商品管理
+  - `cs` 只看到人工客服和商品管理，看不到含 API 密钥的「设置」
+- 管理员可以禁用账号，被禁用的账号下次登录起无法进入；系统至少保留一个可用的管理员
 
 用户数据保存在 `data/users.json` 中，密码采用 PBKDF2-SHA256 进行哈希存储（实现见 `ui/login_dialog.py` 内的 `AuthManager`）。
 
@@ -455,9 +457,11 @@ git grep -n \"API_KEY\\|OPENAI\\|SILICONFLOW\\|sk-\\|Bearer \" -- . \
 | 智谱AI | https://open.bigmodel.cn/api/paas/v4 | glm-4-flash |
 | DeepSeek | https://api.deepseek.com/v1 | deepseek-chat |
 
-你也可以通过环境变量覆盖配置：
-- `RAGPROJECT_API_KEY` / `SILICONFLOW_API_KEY` / `OPENAI_API_KEY`
-- `RAGPROJECT_API_BASE_URL` / `SILICONFLOW_API_BASE_URL` / `OPENAI_BASE_URL`
+说明：
+
+- 知识库的向量模型由硅基流动提供。选择其他服务商且没有自定义 API 地址时，知识检索改用关键词匹配，不会把密钥发给硅基流动
+- 更换服务商时需要输入新服务商的密钥，原来的密钥不会沿用
+- 也可以通过环境变量覆盖配置，见「配置与环境变量」
 
 ---
 

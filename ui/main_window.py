@@ -22,7 +22,7 @@ from ui.statistics_interface import StatisticsInterface
 from ui.user_interface import UserInterface
 from ui.settings_dialog import SettingsDialog
 from core.config import Config
-from core.permissions import get_permission_manager
+from core.permissions import Permission, get_permission_manager
 
 
 class MainWindow(FluentWindow):
@@ -138,15 +138,16 @@ class MainWindow(FluentWindow):
                 "用户管理"
             )
         
-        # 底部设置按钮
-        self.navigationInterface.addItem(
-            routeKey="settings",
-            icon=FluentIcon.SETTING,
-            text="设置",
-            onClick=self._on_settings_clicked,
-            selectable=False,
-            position=NavigationItemPosition.BOTTOM
-        )
+        # 底部设置按钮 - 含 API 密钥，仅有权限的角色可见
+        if self.permission_manager.has_permission(Permission.SETTINGS_EDIT):
+            self.navigationInterface.addItem(
+                routeKey="settings",
+                icon=FluentIcon.SETTING,
+                text="设置",
+                onClick=self._on_settings_clicked,
+                selectable=False,
+                position=NavigationItemPosition.BOTTOM
+            )
     
     def _connect_signals(self):
         """连接信号"""

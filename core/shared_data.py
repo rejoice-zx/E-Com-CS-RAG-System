@@ -762,7 +762,7 @@ class KnowledgeStore:
         if not embedding_client or not vector_store:
             return []
         if not embedding_client.is_available():
-            logger.warning("Embedding服务不可用，降级到关键词匹配")
+            logger.info("%s，使用关键词检索", embedding_client.unavailable_reason())
             return []
 
         uniq = []
@@ -991,7 +991,7 @@ class KnowledgeStore:
             return []
         
         if not embedding_client.is_available():
-            logger.warning("Embedding服务不可用，降级到关键词匹配")
+            logger.info("%s，使用关键词检索", embedding_client.unavailable_reason())
             return []
         
         # 向量化查询
@@ -1249,8 +1249,9 @@ class KnowledgeStore:
         if not embedding_client or not vector_store:
             return "向量检索组件不可用，将使用关键词检索"
         
-        if not embedding_client.is_available():
-            return "未配置 API 密钥，向量索引未更新，将使用关键词检索"
+        reason = embedding_client.unavailable_reason()
+        if reason:
+            return f"{reason}，向量索引未更新，将使用关键词检索"
         
         chunk_ids, chunk_texts = self._chunk_items(items)
         vectors = dict(zip(chunk_ids, self._embed_chunks(chunk_texts, progress_callback)))
@@ -1277,7 +1278,7 @@ class KnowledgeStore:
             vector_store.save()
         logger.info("向量索引更新完成: 成功 %s 条，失败 %s 条", len(ids_by_item) - failed, failed)
         if failed:
-            return f"{failed} 条知识向量化失败，请检查网络和 API 密钥后重试"
+            return f"{failed} 条知识向量化失败：{embedding_client.last_error or '请稍后重试'}"
         return None
     
     def _remove_from_vector_index(self, item_ids: List[str]):
@@ -1345,8 +1346,9 @@ class KnowledgeStore:
         if not vector_store:
             return False, "向量存储不可用"
         
-        if not embedding_client.is_available():
-            return False, "请先配置API密钥"
+        reason = embedding_client.unavailable_reason()
+        if reason:
+            return False, f"{reason}，无法重建索引，知识检索将使用关键词匹配"
         
         items = self.get_all_items()
         chunk_ids, chunk_texts = self._chunk_items(items)
@@ -1356,7 +1358,7 @@ class KnowledgeStore:
             progress_callback("向量化", 0, max(total, 1))
         vectors = self._embed_chunks(chunk_texts, progress_callback)
         if total and not any(vectors):
-            return False, "向量化失败，已保留原有索引。请检查网络和 API 密钥后重试"
+            return False, f"向量化失败：{embedding_client.last_error}。已保留原有索引"
 
         entries = [(cid, vec) for cid, vec in zip(chunk_ids, vectors) if vec]
         failed = total - len(entries)

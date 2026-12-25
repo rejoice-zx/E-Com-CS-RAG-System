@@ -69,8 +69,6 @@ ROLE_PERMISSIONS: Dict[Role, Set[Permission]] = {
         Permission.PRODUCT_CREATE,
         Permission.PRODUCT_EDIT,
         Permission.PRODUCT_DELETE,
-        # 基础设置
-        Permission.SETTINGS_VIEW,
     },
 }
 
@@ -169,10 +167,11 @@ class PermissionManager:
         # 同时清掉旧身份，避免登录失败后仍沿用上一个账号的权限
         self._current_user = None
         self._load_users()
-        if username in self._users:
-            self._current_user = self._users[username]
-            return True
-        return False
+        user = self._users.get(username)
+        if user is None or not user.is_active:
+            return False
+        self._current_user = user
+        return True
     
     def get_current_user(self) -> Optional[User]:
         """获取当前用户"""
