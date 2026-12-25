@@ -142,7 +142,7 @@ class LogViewerPanel(QFrame):
         files = self.log_manager.get_log_files()
         for f in files:
             size_str = self._format_size(f["size"])
-            self.file_combo.addItem(f"{f['name']} ({size_str})", f["name"])
+            self.file_combo.addItem(f"{f['name']} ({size_str})", userData=f["name"])
         
         if files:
             self.current_file = files[0]["name"]

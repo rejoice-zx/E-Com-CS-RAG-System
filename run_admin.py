@@ -34,7 +34,7 @@ def main():
         font.setPointSize(10)
         app.setFont(font)
 
-    from core.ui_utils import install_font_point_size_normalizer
+    from core.ui_utils import install_font_point_size_normalizer, exit_app
     install_font_point_size_normalizer(app)
     
     config = Config()
@@ -70,7 +70,7 @@ def main():
             role=role
         )
         window.show()
-        sys.exit(app.exec())
+        exit_app(app.exec())
     else:
         # 登录取消
         sys.exit(0)

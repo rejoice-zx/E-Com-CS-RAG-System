@@ -4,8 +4,10 @@ UI工具模块
 提供UI响应性优化工具
 """
 
-import time
 import logging
+import os
+import sys
+import time
 from typing import Callable, Optional, Any
 from functools import wraps
 
@@ -338,3 +340,45 @@ def create_progress_callback(callback: Callable[[str, int, int], None],
             throttler.finish()
     
     return throttled_callback
+
+
+# 正在运行的后台线程：[(QThread, worker), ...]
+# 在这里保留引用，避免所属窗口先被销毁时线程对象跟着析构，导致程序崩溃
+_background_threads = []
+
+
+def _is_thread_running(thread) -> bool:
+    try:
+        return thread.isRunning()
+    except RuntimeError:
+        # 底层 C++ 对象已经释放
+        return False
+
+
+def track_thread(thread, worker):
+    """登记后台线程，需在线程启动之后调用"""
+    _background_threads[:] = [t for t in _background_threads if _is_thread_running(t[0])]
+    _background_threads.append((thread, worker))
+
+
+def exit_app(code: int, timeout_ms: int = 2000):
+    """退出程序：先取消并等待后台线程，超时仍未结束则直接结束进程
+
+    网络请求无法中途打断。如果带着运行中的 QThread 正常退出，Qt 会让进程崩溃。
+    """
+    running = [t for t in _background_threads if _is_thread_running(t[0])]
+    for thread, worker in running:
+        if hasattr(worker, "cancel"):
+            worker.cancel()
+        thread.quit()
+
+    deadline = time.monotonic() + timeout_ms / 1000
+    finished = True
+    for thread, _ in running:
+        remaining = max(0, int((deadline - time.monotonic()) * 1000))
+        finished = thread.wait(remaining) and finished
+
+    if not finished:
+        logging.shutdown()
+        os._exit(code)
+    sys.exit(code)

@@ -531,16 +531,10 @@ class LoginDialog(QDialog):
             success, message, require_change, role = self.auth.login(username, password)
             
             if success:
-                # 设置权限管理器的当前用户
-                from core.permissions import get_permission_manager
-                pm = get_permission_manager()
-                pm.set_current_user(username)
-                
                 if require_change:
                     dlg = ChangePasswordDialog(username, self.auth, parent=self)
                     if dlg.exec():
-                        self.login_success.emit(username, role)
-                        self.accept()
+                        self._finish_login(username, role)
                     else:
                         InfoBar.warning(
                             title="需要修改密码",
@@ -549,8 +543,7 @@ class LoginDialog(QDialog):
                             position=InfoBarPosition.TOP,
                         )
                 else:
-                    self.login_success.emit(username, role)
-                    self.accept()
+                    self._finish_login(username, role)
             else:
                 InfoBar.error(
                     title="登录失败",
@@ -560,6 +553,20 @@ class LoginDialog(QDialog):
                 )
         finally:
             self._login_in_progress = False
+    
+    def _finish_login(self, username: str, role: str):
+        """密码验证（和改密）完成后，切换当前用户并关闭对话框"""
+        from core.permissions import get_permission_manager
+        if not get_permission_manager().set_current_user(username):
+            InfoBar.error(
+                title="登录失败",
+                content="读取用户信息失败，请重试",
+                parent=self,
+                position=InfoBarPosition.TOP
+            )
+            return
+        self.login_success.emit(username, role)
+        self.accept()
     
     def _do_register(self):
         """执行注册"""

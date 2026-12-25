@@ -95,7 +95,10 @@ class CategoryCard(CardWidget):
         sorted_items = sorted(data.items(), key=lambda x: -x[1])[:5]  # 只显示前5个
         
         for cat, count in sorted_items:
-            row = QHBoxLayout()
+            # 每行放进独立控件，刷新时才能随控件一起释放
+            row_widget = QWidget()
+            row = QHBoxLayout(row_widget)
+            row.setContentsMargins(0, 0, 0, 0)
             
             name_label = BodyLabel(cat)
             name_label.setFixedWidth(100)
@@ -113,7 +116,7 @@ class CategoryCard(CardWidget):
             count_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             row.addWidget(count_label)
             
-            self.content_layout.addLayout(row)
+            self.content_layout.addWidget(row_widget)
 
 
 class StatisticsInterface(QWidget):

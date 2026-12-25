@@ -2,17 +2,21 @@
 
 echo "================================================================================"
 echo "智能电商客服RAG系统 - 自动安装脚本 (Linux/Mac)"
-echo "版本: v2.1.0"
+echo "版本: v2.3.0"
 echo "================================================================================"
 echo ""
 
 # 检查 Python
 echo "[1/4] 检查 Python 版本..."
 if ! command -v python3 &> /dev/null; then
-    echo "❌ 未检测到 Python3，请先安装 Python 3.8+"
+    echo "❌ 未检测到 Python3，请先安装 Python 3.10+"
     exit 1
 fi
 python3 --version
+if ! python3 -c "import sys; sys.exit(sys.version_info < (3, 10))"; then
+    echo "❌ Python 版本过低，请安装 Python 3.10+"
+    exit 1
+fi
 echo "✅ Python 已安装"
 echo ""
 

@@ -121,6 +121,11 @@ class Validators:
         return Validators.validate_text(value, Validators.MAX_ANSWER_LENGTH, "答案", required)
     
     @staticmethod
+    def split_keywords(text: str) -> List[str]:
+        """拆分关键词，支持中英文逗号和顿号"""
+        return [k.strip() for k in re.split(r"[,，、]", text or "") if k.strip()]
+    
+    @staticmethod
     def validate_keywords(value: Any) -> ValidationResult:
         """验证关键词列表"""
         if value is None:
@@ -128,7 +133,7 @@ class Validators:
         
         if isinstance(value, str):
             # 支持逗号分隔的字符串
-            keywords = [k.strip() for k in value.split(",") if k.strip()]
+            keywords = Validators.split_keywords(value)
         elif isinstance(value, list):
             keywords = [str(k).strip() for k in value if k]
         else:

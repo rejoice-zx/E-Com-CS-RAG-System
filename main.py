@@ -33,7 +33,7 @@ def main():
         font.setPointSize(10)
         app.setFont(font)
 
-    from core.ui_utils import install_font_point_size_normalizer
+    from core.ui_utils import install_font_point_size_normalizer, exit_app
     install_font_point_size_normalizer(app)
     
     config = Config()
@@ -50,7 +50,7 @@ def main():
     chat_window = ChatWindow()
     chat_window.show()
     
-    sys.exit(app.exec())
+    exit_app(app.exec())
 
 
 if __name__ == "__main__":

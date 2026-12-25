@@ -3,7 +3,6 @@
 客户问答界面 - 集成知识库和会话同步
 """
 
-import re
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFrame,
     QScrollArea, QLabel, QStackedWidget, QSizePolicy, QApplication
@@ -22,70 +21,8 @@ from core.conversation import ConversationManager, Conversation
 from core.api_client import APIClient
 from core.shared_data import KnowledgeStore
 from core.statistics import StatisticsManager
-
-
-class MarkdownRenderer:
-    """简易 Markdown 渲染器，将 Markdown 转换为 HTML"""
-    
-    @staticmethod
-    def render(text: str) -> str:
-        """将 Markdown 文本转换为 HTML"""
-        if not text:
-            return ""
-        
-        # 转义 HTML 特殊字符（但保留我们要处理的 Markdown 语法）
-        text = text.replace("&", "&amp;")
-        text = text.replace("<", "&lt;")
-        text = text.replace(">", "&gt;")
-        
-        # 处理代码块 ```code```
-        def replace_code_block(match):
-            lang = match.group(1) or ""
-            code = match.group(2).strip()
-            return f'<pre style="background-color: #f5f5f5; padding: 10px; border-radius: 6px; font-family: Consolas, Monaco, monospace; font-size: 13px; margin: 6px 0; white-space: pre-wrap; word-wrap: break-word;"><code>{code}</code></pre>'
-        
-        text = re.sub(r'```(\w*)\n(.*?)```', replace_code_block, text, flags=re.DOTALL)
-        
-        # 处理行内代码 `code`
-        text = re.sub(
-            r'`([^`]+)`',
-            r'<code style="background-color: #f0f0f0; padding: 1px 4px; border-radius: 3px; font-family: Consolas, Monaco, monospace; font-size: 13px;">\1</code>',
-            text
-        )
-        
-        # 处理粗体 **text** 或 __text__
-        text = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', text)
-        text = re.sub(r'__(.+?)__', r'<b>\1</b>', text)
-        
-        # 处理斜体 *text* 或 _text_（注意不要和粗体冲突）
-        text = re.sub(r'(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)', r'<i>\1</i>', text)
-        text = re.sub(r'(?<!_)_(?!_)(.+?)(?<!_)_(?!_)', r'<i>\1</i>', text)
-        
-        # 处理标题
-        text = re.sub(r'^### (.+)$', r'<div style="font-weight: bold; font-size: 14px; margin: 6px 0;">\1</div>', text, flags=re.MULTILINE)
-        text = re.sub(r'^## (.+)$', r'<div style="font-weight: bold; font-size: 15px; margin: 6px 0;">\1</div>', text, flags=re.MULTILINE)
-        text = re.sub(r'^# (.+)$', r'<div style="font-weight: bold; font-size: 16px; margin: 6px 0;">\1</div>', text, flags=re.MULTILINE)
-        
-        # 处理无序列表
-        text = re.sub(r'^[\-\*] (.+)$', r'• \1<br>', text, flags=re.MULTILINE)
-        
-        # 处理有序列表
-        text = re.sub(r'^(\d+)\. (.+)$', r'\1. \2<br>', text, flags=re.MULTILINE)
-        
-        # 处理链接 [text](url)
-        text = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', r'<a href="\2" style="color: #1976d2;">\1</a>', text)
-        
-        # 处理分隔线
-        text = re.sub(r'^---+$', r'<hr style="border: none; border-top: 1px solid #e0e0e0; margin: 8px 0;">', text, flags=re.MULTILINE)
-        
-        # 处理换行
-        text = text.replace('\n\n', '<br><br>')
-        text = text.replace('\n', '<br>')
-        
-        # 清理多余的换行
-        text = re.sub(r'(<br>){3,}', '<br><br>', text)
-        
-        return text
+from core.ui_utils import track_thread
+from ui.markdown_renderer import set_markdown
 
 
 class ChatWorker(QObject):
@@ -291,7 +228,7 @@ class Sidebar(QFrame):
         
         self.setFixedWidth(260)
         self.setStyleSheet("""
-            QFrame {
+            Sidebar {
                 background-color: transparent;
                 border-right: 1px solid rgba(0,0,0,0.1);
             }
@@ -365,6 +302,9 @@ class Sidebar(QFrame):
         for conv in conversations:
             self._add_item(conv)
         self.list_layout.addStretch()
+        
+        # 列表项重建后恢复当前对话的高亮
+        self._select(self.current_id)
     
     def add_conversation(self, conv: Conversation):
         """添加新对话"""
@@ -434,6 +374,7 @@ class MessageBubble(QFrame):
                 }
             """)
             label = BodyLabel(content)
+            label.setTextFormat(Qt.PlainText)
             label.setWordWrap(True)
             label.setStyleSheet("color: #000000; font-size: 14px; border: none; background: transparent;")
             layout.addWidget(label)
@@ -462,9 +403,6 @@ class MessageBubble(QFrame):
             
             # 使用 QLabel 显示 Markdown 渲染后的 HTML
             content_label = QLabel()
-            content_label.setWordWrap(True)
-            content_label.setTextFormat(Qt.RichText)
-            content_label.setOpenExternalLinks(True)
             content_label.setStyleSheet("""
                 QLabel {
                     border: none;
@@ -475,9 +413,7 @@ class MessageBubble(QFrame):
                 }
             """)
             
-            # 渲染 Markdown
-            html_content = MarkdownRenderer.render(content)
-            content_label.setText(html_content)
+            set_markdown(content_label, content)
             
             layout.addWidget(content_label)
 
@@ -826,6 +762,7 @@ class ChatInterface(QWidget):
         self._chat_thread.finished.connect(self._cleanup_chat_thread)
 
         self._chat_thread.start()
+        track_thread(self._chat_thread, self._chat_worker)
 
     def _set_sending(self, sending: bool):
         self._sending = sending
@@ -846,7 +783,6 @@ class ChatInterface(QWidget):
         if self.conv_manager.current_conversation:
             self._current_conv_id = self.conv_manager.current_conversation.id
             self._rendered_message_count = len(self.conv_manager.current_conversation.messages)
-        self._set_sending(False)
 
     def _on_ai_failed(self, message: str):
         InfoBar.error(
@@ -855,7 +791,6 @@ class ChatInterface(QWidget):
             parent=self,
             position=InfoBarPosition.TOP
         )
-        self._set_sending(False)
 
     def _cleanup_chat_thread(self):
         """清理聊天线程资源 - 确保正确释放内存"""
@@ -885,6 +820,9 @@ class ChatInterface(QWidget):
             except:
                 pass
             self._chat_thread = None
+
+        # 旧线程清理完才允许再次发送，避免误取消新任务
+        self._set_sending(False)
 
     def _refresh_human_conversation(self):
         if self._sending:

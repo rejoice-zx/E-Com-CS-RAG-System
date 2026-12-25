@@ -12,6 +12,8 @@ from typing import Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass, field, asdict
 from collections import Counter
 
+from core.file_lock import atomic_write_json
+
 logger = logging.getLogger(__name__)
 
 
@@ -81,6 +83,14 @@ class StatisticsManager:
         os.makedirs(data_dir, exist_ok=True)
         return data_dir
     
+    @staticmethod
+    def _parse_time(message) -> Optional[datetime]:
+        """解析消息时间，格式无效时返回 None"""
+        try:
+            return datetime.fromisoformat(message.timestamp)
+        except (TypeError, ValueError):
+            return None
+    
     def _load_stats(self):
         """加载统计数据"""
         if os.path.exists(self._stats_file):
@@ -90,7 +100,6 @@ class StatisticsManager:
                     self._question_counter = Counter(data.get("question_counter", {}))
             except Exception as e:
                 logger.exception("加载统计数据失败")
-                self._question_counter = Counter()
     
     def _save_stats(self):
         """保存统计数据"""
@@ -99,8 +108,7 @@ class StatisticsManager:
                 "question_counter": dict(self._question_counter),
                 "last_updated": datetime.now().isoformat()
             }
-            with open(self._stats_file, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            atomic_write_json(self._stats_file, data)
         except Exception as e:
             logger.exception("保存统计数据失败")
     
@@ -109,10 +117,10 @@ class StatisticsManager:
         # 简化问题（去除标点，截断）
         simplified = question.strip()[:50]
         if simplified:
+            # 客户窗口和管理后台可能是两个进程，先读取最新计数再累加
+            self._load_stats()
             self._question_counter[simplified] += 1
-            # 定期保存
-            if sum(self._question_counter.values()) % 10 == 0:
-                self._save_stats()
+            self._save_stats()
     
     def get_usage_stats(self) -> UsageStats:
         """获取使用统计"""
@@ -154,17 +162,14 @@ class StatisticsManager:
                 stats.total_messages += len(conv.messages)
                 
                 # 时间范围统计
-                if conv.messages:
-                    try:
-                        first_msg_time = datetime.fromisoformat(conv.messages[0].get("timestamp", ""))
-                        if first_msg_time >= today_start:
-                            stats.conversations_today += 1
-                        if first_msg_time >= week_start:
-                            stats.conversations_this_week += 1
-                        if first_msg_time >= month_start:
-                            stats.conversations_this_month += 1
-                    except:
-                        pass
+                first_msg_time = self._parse_time(conv.messages[0]) if conv.messages else None
+                if first_msg_time:
+                    if first_msg_time >= today_start:
+                        stats.conversations_today += 1
+                    if first_msg_time >= week_start:
+                        stats.conversations_this_week += 1
+                    if first_msg_time >= month_start:
+                        stats.conversations_this_month += 1
             
             # 获取用户统计
             users_file = os.path.join(self._data_dir, "users.json")
@@ -174,6 +179,7 @@ class StatisticsManager:
                     stats.total_users = len(users)
             
             # 热门问题
+            self._load_stats()
             stats.top_questions = self._question_counter.most_common(10)
             
             # 性能统计
@@ -183,9 +189,9 @@ class StatisticsManager:
                 summary = monitor.get_summary()
                 
                 if "metrics" in summary:
-                    api_metrics = summary["metrics"].get("api_call", {})
+                    api_metrics = summary["metrics"].get("chat_api", {})
                     if api_metrics:
-                        stats.avg_response_time_ms = api_metrics.get("avg", 0) * 1000
+                        stats.avg_response_time_ms = api_metrics.get("avg_duration", 0) * 1000
                         stats.success_rate = api_metrics.get("success_rate", 0)
             except:
                 pass
@@ -215,19 +221,17 @@ class StatisticsManager:
             if conv.messages:
                 # 统计用户和助手消息
                 for msg in conv.messages:
-                    role = msg.get("role", "")
+                    role = msg.role
                     if role == "user":
                         stats.user_messages += 1
                     elif role == "assistant":
                         stats.assistant_messages += 1
                 
                 # 时间统计
-                try:
-                    stats.start_time = datetime.fromisoformat(conv.messages[0].get("timestamp", ""))
-                    stats.end_time = datetime.fromisoformat(conv.messages[-1].get("timestamp", ""))
+                stats.start_time = self._parse_time(conv.messages[0])
+                stats.end_time = self._parse_time(conv.messages[-1])
+                if stats.start_time and stats.end_time:
                     stats.duration_seconds = (stats.end_time - stats.start_time).total_seconds()
-                except:
-                    pass
             
             return stats
         except Exception as e:
@@ -254,14 +258,10 @@ class StatisticsManager:
                 day_messages = 0
                 
                 for conv in conversations:
-                    if conv.messages:
-                        try:
-                            first_msg_time = datetime.fromisoformat(conv.messages[0].get("timestamp", ""))
-                            if day_start <= first_msg_time < day_end:
-                                day_convs += 1
-                                day_messages += len(conv.messages)
-                        except:
-                            pass
+                    first_msg_time = self._parse_time(conv.messages[0]) if conv.messages else None
+                    if first_msg_time and day_start <= first_msg_time < day_end:
+                        day_convs += 1
+                        day_messages += len(conv.messages)
                 
                 daily_stats.append({
                     "date": day_start.strftime("%Y-%m-%d"),

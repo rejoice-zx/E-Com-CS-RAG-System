@@ -10,6 +10,7 @@ import logging
 from datetime import datetime
 from typing import List, Dict, Optional, Tuple
 
+from core.file_lock import FileLock, atomic_write_json, quarantine_file
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,7 @@ class Conversation:
     STATUS_PENDING_HUMAN = "pending_human"  # 等待人工接入
     STATUS_HUMAN_HANDLING = "human_handling"  # 人工处理中
     STATUS_HUMAN_CLOSED = "human_closed"  # 人工处理完成
+    STATUS_RESOLVED = "resolved"  # 已在工作台标记解决
     
     def __init__(self, conv_id: str = None, title: str = "新对话", messages: List[Message] = None):
         self.id = conv_id or str(uuid.uuid4())
@@ -64,12 +66,16 @@ class Conversation:
         self.updated_at = self.created_at
         self.status = self.STATUS_NORMAL  # 对话状态
         self.human_agent_id = None  # 处理的人工客服ID
+        self.feedback = None  # 工作台评价："like"、"dislike" 或 None
     
     def add_message(self, role: str, content: str, confidence: float = None, rag_trace: dict = None) -> Message:
         """添加消息"""
         message = Message(role, content, confidence=confidence, rag_trace=rag_trace)
         self.messages.append(message)
         self.updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # 客户在问题解决后继续提问，会话重新变为进行中
+        if role == "user" and self.status in (self.STATUS_RESOLVED, self.STATUS_HUMAN_CLOSED):
+            self.back_to_ai()
         # 自动更新标题（取第一条用户消息的前20个字符）
         if role == "user" and self.title == "新对话":
             self.title = content[:20] + ("..." if len(content) > 20 else "")
@@ -91,6 +97,14 @@ class Conversation:
         self.status = self.STATUS_HUMAN_CLOSED
         self.updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     
+    def mark_resolved(self):
+        """标记为已解决；人工服务中的对话同时结束人工服务"""
+        if self.status in (self.STATUS_PENDING_HUMAN, self.STATUS_HUMAN_HANDLING):
+            self.close_human_service()
+            return
+        self.status = self.STATUS_RESOLVED
+        self.updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    
     def back_to_ai(self):
         """返回AI对话"""
         self.status = self.STATUS_NORMAL
@@ -105,7 +119,8 @@ class Conversation:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "status": self.status,
-            "human_agent_id": self.human_agent_id
+            "human_agent_id": self.human_agent_id,
+            "feedback": self.feedback
         }
     
     @classmethod
@@ -119,6 +134,7 @@ class Conversation:
         conv.updated_at = data.get("updated_at", conv.updated_at)
         conv.status = data.get("status", cls.STATUS_NORMAL)
         conv.human_agent_id = data.get("human_agent_id")
+        conv.feedback = data.get("feedback")
         return conv
 
 
@@ -178,11 +194,15 @@ class ConversationManager:
             try:
                 with open(filepath, 'r', encoding='utf-8') as f:
                     data = json.load(f)
-                    conv = Conversation.from_dict(data)
-                    self.conversations[conv.id] = conv
-                    self._conversation_ids.append(conv.id)
-            except (json.JSONDecodeError, IOError):
-                continue
+                conv = Conversation.from_dict(data)
+                self.conversations[conv.id] = conv
+                self._conversation_ids.append(conv.id)
+            except OSError:
+                logger.warning("读取对话失败: %s", filepath)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                # JSON 损坏或缺少必要字段
+                logger.exception("对话文件已损坏")
+                quarantine_file(filepath)
 
         if current_id and current_id in self.conversations:
             self.current_conversation = self.conversations[current_id]
@@ -194,13 +214,10 @@ class ConversationManager:
         data_dir = self._get_data_dir()
         filepath = os.path.join(data_dir, f"{conversation.id}.json")
         try:
-            from core.file_lock import FileLock
-            
             # 使用文件锁保护写入
             lock = FileLock(filepath, timeout=5.0)
             with lock:
-                with open(filepath, 'w', encoding='utf-8') as f:
-                    json.dump(conversation.to_dict(), f, ensure_ascii=False, indent=2)
+                atomic_write_json(filepath, conversation.to_dict())
         except TimeoutError:
             logger.error("保存对话失败：无法获取文件锁")
         except IOError as e:
@@ -243,8 +260,7 @@ class ConversationManager:
                     statuses = json.load(f)
                 if conv_id in statuses:
                     del statuses[conv_id]
-                    with open(status_file, 'w', encoding='utf-8') as f:
-                        json.dump(statuses, f, ensure_ascii=False, indent=2)
+                    atomic_write_json(status_file, statuses)
             except Exception as e:
                 logger.exception("清理会话状态失败")
     
@@ -293,6 +309,9 @@ class ConversationManager:
             latest = self.conversations.get(conv_id)
             if latest is not None and latest is not self.current_conversation:
                 self.current_conversation = latest
+            if role == "user":
+                # 清掉旧版本留下的"已解决"标记
+                self._cleanup_session_status(conv_id)
             message = self.current_conversation.add_message(role, content, confidence, rag_trace=rag_trace)
             self._save_conversation(self.current_conversation)
             return message

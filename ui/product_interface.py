@@ -19,7 +19,7 @@ from qfluentwidgets import (
 )
 
 from core.shared_data import ProductStore, ProductItem
-from core.validators import ProductValidator
+from core.validators import ProductValidator, Validators
 from core.search import AdvancedSearch, SearchMode
 
 
@@ -225,7 +225,9 @@ class AddProductDialog(QDialog):
         if index >= 0:
             self.category_combo.setCurrentIndex(index)
         else:
-            self.category_combo.setCurrentText(self.product.category)
+            # 不在预设里的分类要先加入选项，否则保存时会被改成第一个预设分类
+            self.category_combo.addItem(self.product.category)
+            self.category_combo.setCurrentIndex(self.category_combo.count() - 1)
         
         self.keywords_edit.setText(", ".join(self.product.keywords))
         self.desc_edit.setPlainText(self.product.description)
@@ -276,7 +278,7 @@ class AddProductDialog(QDialog):
     
     def get_data(self):
         """获取输入数据"""
-        keywords = [k.strip() for k in self.keywords_edit.text().split(",") if k.strip()]
+        keywords = Validators.split_keywords(self.keywords_edit.text())
         
         specs = {}
         for _, key_edit, value_edit in self.spec_rows:
@@ -305,7 +307,7 @@ class ProductCategoryPanel(QFrame):
         super().__init__(parent)
         self.setFixedWidth(220)
         self.setStyleSheet("""
-            QFrame { 
+            ProductCategoryPanel { 
                 border-right: 1px solid rgba(0,0,0,0.1);
                 background-color: #FAFAFA;
             }
@@ -417,7 +419,8 @@ class ProductListPanel(QFrame):
         
         self.search = SearchLineEdit()
         self.search.setPlaceholderText("搜索商品...")
-        self.search.setFixedWidth(200)
+        self.search.setMinimumWidth(110)
+        self.search.setMaximumWidth(200)
         self.search.textChanged.connect(self._on_search)
         top.addWidget(self.search)
         
@@ -439,11 +442,12 @@ class ProductListPanel(QFrame):
         self.table.setColumnCount(6)
         self.table.setHorizontalHeaderLabels(["ID", "商品名称", "价格", "库存", "分类", "操作"])
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.table.setColumnWidth(0, 60)
-        self.table.setColumnWidth(2, 100)
-        self.table.setColumnWidth(3, 80)
-        self.table.setColumnWidth(4, 80)
-        self.table.setColumnWidth(5, 80)
+        self.table.verticalHeader().hide()
+        self.table.setColumnWidth(0, 80)
+        self.table.setColumnWidth(2, 110)
+        self.table.setColumnWidth(3, 70)
+        self.table.setColumnWidth(4, 100)
+        self.table.setColumnWidth(5, 90)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.cellClicked.connect(self._on_row_clicked)
@@ -451,6 +455,11 @@ class ProductListPanel(QFrame):
         layout.addWidget(self.table, 1)
         
         self._load_all()
+    
+    def resizeEvent(self, event):
+        """窗口较窄时隐藏分类列（左侧已有分类），把宽度留给商品名称"""
+        super().resizeEvent(event)
+        self.table.setColumnHidden(4, self.width() < 660)
     
     def _load_all(self):
         self.current_products = self.product_store.get_all_products()
@@ -568,7 +577,11 @@ class ProductListPanel(QFrame):
             self
         )
         if w.exec():
-            self.product_store.delete_product(product.id)
+            try:
+                self.product_store.delete_product(product.id)
+            except RuntimeError as e:
+                InfoBar.error(title="删除失败", content=str(e), parent=self, position=InfoBarPosition.TOP)
+                return
             self._load_all()
             self.product_deleted.emit(product.id)
             InfoBar.success(
@@ -586,8 +599,8 @@ class ProductDetailPanel(QFrame):
     
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedWidth(350)
-        self.setStyleSheet("QFrame { border-left: 1px solid rgba(0,0,0,0.1); }")
+        self.setFixedWidth(310)
+        self.setStyleSheet("ProductDetailPanel { background-color: transparent; border-left: 1px solid rgba(0,0,0,0.1); }")
         
         self.product_store = ProductStore()
         self.current_product = None

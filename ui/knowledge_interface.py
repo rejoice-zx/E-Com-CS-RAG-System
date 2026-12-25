@@ -22,8 +22,8 @@ from qfluentwidgets import (
 )
 
 from core.shared_data import KnowledgeStore, KnowledgeItem
-from core.ui_utils import ProgressThrottler
-from core.validators import KnowledgeValidator
+from core.ui_utils import ProgressThrottler, track_thread
+from core.validators import KnowledgeValidator, Validators
 from core.search import AdvancedSearch, SearchMode
 
 
@@ -163,7 +163,9 @@ class AddKnowledgeDialog(QDialog):
         if index >= 0:
             self.category_combo.setCurrentIndex(index)
         else:
-            self.category_combo.setCurrentText(self.knowledge_item.category)
+            # 不在预设里的分类要先加入选项，否则保存时会被改成第一个预设分类
+            self.category_combo.addItem(self.knowledge_item.category)
+            self.category_combo.setCurrentIndex(self.category_combo.count() - 1)
     
     def _validate_and_accept(self):
         """验证并保存"""
@@ -192,7 +194,7 @@ class AddKnowledgeDialog(QDialog):
     
     def get_data(self):
         """获取输入数据"""
-        keywords = [k.strip() for k in self.keywords_edit.text().split(",") if k.strip()]
+        keywords = Validators.split_keywords(self.keywords_edit.text())
         return {
             "question": self.question_edit.text().strip(),
             "answer": self.answer_edit.toPlainText().strip(),
@@ -208,9 +210,9 @@ class KnowledgeTreePanel(QFrame):
     
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedWidth(240)
+        self.setFixedWidth(220)
         self.setStyleSheet("""
-            QFrame { 
+            KnowledgeTreePanel { 
                 border-right: 1px solid rgba(0,0,0,0.1);
                 background-color: #FAFAFA;
             }
@@ -318,6 +320,7 @@ class DocumentListPanel(QFrame):
         
         self.knowledge_store = KnowledgeStore()
         self.current_items = []
+        self.current_category = "全部"
         
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -331,7 +334,8 @@ class DocumentListPanel(QFrame):
         
         self.search = SearchLineEdit()
         self.search.setPlaceholderText("搜索知识...")
-        self.search.setFixedWidth(200)
+        self.search.setMinimumWidth(110)
+        self.search.setMaximumWidth(200)
         self.search.textChanged.connect(self._on_search)
         top.addWidget(self.search)
         
@@ -353,10 +357,11 @@ class DocumentListPanel(QFrame):
         self.table.setColumnCount(5)
         self.table.setHorizontalHeaderLabels(["ID", "问题", "分类", "关键词", "操作"])
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.table.setColumnWidth(0, 60)
+        self.table.verticalHeader().hide()
+        self.table.setColumnWidth(0, 100)
         self.table.setColumnWidth(2, 100)
         self.table.setColumnWidth(3, 150)
-        self.table.setColumnWidth(4, 80)
+        self.table.setColumnWidth(4, 90)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.cellClicked.connect(self._on_row_clicked)
@@ -365,17 +370,31 @@ class DocumentListPanel(QFrame):
         
         self._load_all()
     
+    def resizeEvent(self, event):
+        """窗口较窄时隐藏关键词列，把宽度留给问题"""
+        super().resizeEvent(event)
+        self.table.setColumnHidden(3, self.width() < 660)
+    
     def _load_all(self):
+        self.current_category = "全部"
         self.current_items = self.knowledge_store.get_all_items()
         self._refresh_table()
     
     def load_by_category(self, category: str):
         # 不修改标题，避免UI重叠
+        self.current_category = category
         if category == "全部":
             self.current_items = self.knowledge_store.get_all_items()
         else:
             self.current_items = [i for i in self.knowledge_store.items if i.category == category]
         self._refresh_table()
+    
+    def refresh(self):
+        """重新读取数据，保留当前的搜索或分类"""
+        if self.search.text():
+            self._on_search(self.search.text())
+        else:
+            self.load_by_category(self.current_category)
     
     def _on_search(self, text: str):
         if not text:
@@ -468,7 +487,11 @@ class DocumentListPanel(QFrame):
         
         w = MessageBox("确认删除", f"确定要删除知识 {item.id} 吗？\n\n问题：{item.question[:30]}...", self)
         if w.exec():
-            self.knowledge_store.delete_item(item.id)
+            try:
+                self.knowledge_store.delete_item(item.id)
+            except RuntimeError as e:
+                InfoBar.error(title="删除失败", content=str(e), parent=self, position=InfoBarPosition.TOP)
+                return
             self._load_all()
             self.item_deleted.emit(item.id)
             InfoBar.success(
@@ -487,8 +510,8 @@ class DocumentDetailPanel(QFrame):
     
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedWidth(350)
-        self.setStyleSheet("QFrame { border-left: 1px solid rgba(0,0,0,0.1); }")
+        self.setFixedWidth(310)
+        self.setStyleSheet("DocumentDetailPanel { background-color: transparent; border-left: 1px solid rgba(0,0,0,0.1); }")
         
         from core.config import Config
         from core.shared_data import KnowledgeStore
@@ -543,14 +566,14 @@ class DocumentDetailPanel(QFrame):
         self.chunk_size = SpinBox()
         self.chunk_size.setRange(100, 2000)
         self.chunk_size.setValue(self.config.get("chunk_size", 500))
-        self.chunk_size.valueChanged.connect(self._save_config)
+        self.chunk_size.valueChanged.connect(self._on_chunk_size_changed)
         size_row.addWidget(self.chunk_size)
         config_layout.addLayout(size_row)
         
         overlap_row = QHBoxLayout()
         overlap_row.addWidget(BodyLabel("重叠大小:"))
         self.overlap = SpinBox()
-        self.overlap.setRange(0, 500)
+        self.overlap.setRange(0, self._max_overlap())
         self.overlap.setValue(self.config.get("chunk_overlap", 50))
         self.overlap.valueChanged.connect(self._save_config)
         overlap_row.addWidget(self.overlap)
@@ -594,13 +617,22 @@ class DocumentDetailPanel(QFrame):
             result = dialog.exec()
             if result:
                 data = dialog.get_data()
-                self.knowledge_store.update_item(
+                ok = self.knowledge_store.update_item(
                     self.current_item.id,
                     question=data["question"],
                     answer=data["answer"],
                     keywords=data["keywords"],
                     category=data["category"]
                 )
+                if not ok:
+                    self.item_updated.emit()
+                    InfoBar.warning(
+                        title="更新失败",
+                        content="该知识已被删除，列表已刷新",
+                        parent=self,
+                        position=InfoBarPosition.TOP
+                    )
+                    return
                 # 重新加载知识
                 updated = self.knowledge_store.get_item_by_id(self.current_item.id)
                 if updated:
@@ -635,6 +667,17 @@ class DocumentDetailPanel(QFrame):
                 parent=self,
                 position=InfoBarPosition.TOP
             )
+    
+    def _max_overlap(self) -> int:
+        """重叠最多取分块大小的一半，且不超过 500"""
+        return min(500, self.chunk_size.value() // 2)
+    
+    def _on_chunk_size_changed(self):
+        """分块变小时，同步收紧重叠上限"""
+        self.overlap.blockSignals(True)
+        self.overlap.setMaximum(self._max_overlap())
+        self.overlap.blockSignals(False)
+        self._save_config()
     
     def _save_config(self):
         """保存配置"""
@@ -700,6 +743,7 @@ class DocumentDetailPanel(QFrame):
         self._rebuild_thread.finished.connect(self._cleanup_rebuild_thread)
 
         self._rebuild_thread.start()
+        track_thread(self._rebuild_thread, self._rebuild_worker)
 
     def _on_rebuild_progress(self, stage: str, current: int, total: int):
         if total <= 0:
@@ -901,5 +945,11 @@ class KnowledgeInterface(QWidget):
     
     def _on_item_changed(self, *args):
         """知识变更后刷新"""
-        self.tree_panel.refresh()
         self.toolbar.refresh_stats()
+        self.tree_panel.refresh()
+        self.doc_list_panel.refresh()
+    
+    def showEvent(self, event):
+        """切换到本页时刷新，商品同步等操作可能已改过知识库"""
+        super().showEvent(event)
+        self._on_item_changed()

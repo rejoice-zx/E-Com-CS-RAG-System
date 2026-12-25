@@ -93,9 +93,20 @@ class Config:
         if os.path.exists(config_path):
             try:
                 with open(config_path, 'r', encoding='utf-8') as f:
-                    self._config = json.load(f)
-            except (json.JSONDecodeError, IOError):
-                self._config = self._get_default_config()
+                    loaded = json.load(f)
+                if not isinstance(loaded, dict):
+                    raise ValueError("配置内容不是 JSON 对象")
+                self._config = loaded
+            except OSError:
+                logger.exception("读取配置失败")
+                self._config = self._config or self._get_default_config()
+            except ValueError:
+                # 含 JSON 解析错误：保留原文件，沿用内存中的配置
+                logger.exception("配置文件已损坏")
+                from core.file_lock import quarantine_file
+                quarantine_file(config_path)
+                self._config = self._config or self._get_default_config()
+                self._save_config()
         else:
             self._config = self._get_default_config()
             self._save_config()
@@ -146,16 +157,15 @@ class Config:
         """保存配置（带文件锁）"""
         config_path = self._get_config_path()
         try:
-            from core.file_lock import FileLock
+            from core.file_lock import FileLock, atomic_write_json
             
             # 使用文件锁保护写入
             lock = FileLock(config_path, timeout=5.0)
             with lock:
-                with open(config_path, 'w', encoding='utf-8') as f:
-                    cfg = self._config if isinstance(self._config, dict) else {}
-                    # 排除敏感字段
-                    to_save = {k: v for k, v in cfg.items() if k not in ["api_key", "api_key_protected"]}
-                    json.dump(to_save, f, ensure_ascii=False, indent=2)
+                cfg = self._config if isinstance(self._config, dict) else {}
+                # 排除敏感字段
+                to_save = {k: v for k, v in cfg.items() if k not in ["api_key", "api_key_protected"]}
+                atomic_write_json(config_path, to_save)
         except TimeoutError:
             logger.error("保存配置失败：无法获取文件锁")
         except IOError as e:

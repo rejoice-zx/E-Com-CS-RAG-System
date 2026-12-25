@@ -44,8 +44,11 @@ class MainWindow(FluentWindow):
         # 根据角色显示不同的窗口标题
         role_name = "管理员" if self.role == "admin" else "客服"
         self.setWindowTitle(f"智能电商客服RAG系统 - {self.username} ({role_name})")
-        self.resize(1200, 750)
-        self.setMinimumSize(1000, 650)
+        self.setMinimumSize(1100, 650)
+        # 默认窗口放得下三栏页面，小屏幕上不超出可用区域
+        from PySide6.QtGui import QGuiApplication
+        available = QGuiApplication.primaryScreen().availableGeometry()
+        self.resize(min(1360, available.width()), min(800, available.height()))
         
         # 窗口居中
         self._center_window()

@@ -11,6 +11,8 @@ from enum import Enum
 from typing import Dict, List, Set, Optional
 from dataclasses import dataclass, field, asdict
 
+from core.file_lock import atomic_write_json
+
 logger = logging.getLogger(__name__)
 
 
@@ -123,8 +125,9 @@ class PermissionManager:
             try:
                 with open(self._users_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
+                    users = {}
                     for username, user_data in data.items():
-                        self._users[username] = User(
+                        users[username] = User(
                             username=username,
                             password_hash=user_data.get("password", ""),
                             role=user_data.get("role", "readonly"),
@@ -136,6 +139,7 @@ class PermissionManager:
                             custom_permissions=user_data.get("custom_permissions", []),
                             denied_permissions=user_data.get("denied_permissions", []),
                         )
+                    self._users = users
             except Exception as e:
                 logger.exception("加载用户数据失败")
     
@@ -155,13 +159,16 @@ class PermissionManager:
                     "custom_permissions": user.custom_permissions,
                     "denied_permissions": user.denied_permissions,
                 }
-            with open(self._users_file, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            atomic_write_json(self._users_file, data)
         except Exception as e:
             logger.exception("保存用户数据失败")
     
     def set_current_user(self, username: str) -> bool:
-        """设置当前用户"""
+        """设置当前用户，失败时当前用户为空"""
+        # 用户可能是启动后才新增或改过角色的，先读取最新数据；
+        # 同时清掉旧身份，避免登录失败后仍沿用上一个账号的权限
+        self._current_user = None
+        self._load_users()
         if username in self._users:
             self._current_user = self._users[username]
             return True

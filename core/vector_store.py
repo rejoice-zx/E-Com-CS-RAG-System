@@ -19,6 +19,7 @@ import logging
 from typing import List, Tuple, Optional, Dict
 from enum import Enum
 
+from core.file_lock import atomic_write_json
 
 logger = logging.getLogger(__name__)
 
@@ -236,8 +237,7 @@ class VectorStore:
                 "index_type": self._index_type.value,
                 "is_trained": self._is_trained
             }
-            with open(self._map_file, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            atomic_write_json(self._map_file, data)
         except Exception as e:
             logger.exception("保存向量映射失败")
         
@@ -423,6 +423,9 @@ class VectorStore:
         if not query_vector:
             return []
 
+        # 清除上一次查询留下的错误，否则之后的正常查询也会被当成失败
+        self._last_error = None
+
         if len(query_vector) != self._dimension:
             self._last_error = {
                 "type": "dimension_mismatch",
@@ -531,6 +534,50 @@ class VectorStore:
         self._pending_vectors = []
         if hasattr(self, '_vectors'):
             self._vectors = []
+    
+    def replace_all(self, entries: List[Tuple[str, List[float]]]) -> bool:
+        """用一批新向量整体替换索引并存盘；数据有误时保留原索引
+        
+        Args:
+            entries: [(向量ID, 向量), ...]
+        """
+        if not entries:
+            self.clear()
+            self.save()
+            return True
+        
+        dimension = len(entries[0][1])
+        for _, vector in entries:
+            if len(vector) != dimension:
+                self._last_error = {
+                    "type": "dimension_mismatch",
+                    "expected": dimension,
+                    "actual": len(vector),
+                    "op": "replace_all",
+                }
+                return False
+        
+        vectors = np.array([vector for _, vector in entries], dtype=np.float32)
+        new_index = None
+        if FAISS_AVAILABLE:
+            faiss.normalize_L2(vectors)
+            new_index = faiss.IndexIDMap2(faiss.IndexFlatIP(dimension))
+            new_index.add_with_ids(vectors, np.arange(len(entries), dtype=np.int64))
+        else:
+            self._vectors = list(vectors)
+        
+        self._index = new_index
+        self._id_map = {i: item_id for i, (item_id, _) in enumerate(entries)}
+        self._reverse_map = {item_id: i for i, item_id in self._id_map.items()}
+        self._next_id = len(entries)
+        self._dimension = dimension
+        self._index_type = IndexType.FLAT
+        self._is_trained = True
+        self._pending_vectors = []
+        self._built_embedding_model = self._get_current_embedding_model()
+        self._last_error = None
+        self.save()
+        return True
     
     @property
     def count(self) -> int:

@@ -10,14 +10,17 @@
 
 
 from typing import List, Optional, Tuple, Dict, Callable
-from dataclasses import dataclass, field, asdict
+from contextlib import contextmanager
+from dataclasses import dataclass, field, asdict, replace
 from datetime import datetime
 import json
 import os
 import logging
 import re
+import threading
 
 from core.config import Config
+from core.file_lock import FileLock, atomic_write_json, quarantine_file
 
 
 logger = logging.getLogger(__name__)
@@ -257,11 +260,29 @@ class RAGSearchResult:
 
 
 class KnowledgeStore:
-    """知识库存储 - JSON文件持久化 + 向量检索 + 倒排索引"""
-    _cache_mtime: float | None = None
-    _cache_raw_items: list[dict] | None = None
+    """知识库存储 - JSON文件持久化 + 向量检索 + 倒排索引
+
+    进程内共享同一个实例；其他进程改过数据文件时，会在下次使用前自动重新加载。
+    """
+
+    _instance = None
+    _instance_lock = threading.Lock()
+    
+    def __new__(cls):
+        with cls._instance_lock:
+            if cls._instance is None:
+                instance = super().__new__(cls)
+                instance._setup()
+                cls._instance = instance
+        return cls._instance
 
     def __init__(self):
+        # 每次获取实例时，检查数据文件是否被其他进程更新
+        self._reload_if_changed()
+
+    def _setup(self):
+        self._lock = threading.RLock()
+        self._file_signature: Optional[Tuple[int, int]] = None
         self.items: List[KnowledgeItem] = []
         self.config = Config()
         self._data_file = self._get_data_file()
@@ -321,62 +342,88 @@ class KnowledgeStore:
         os.makedirs(data_dir, exist_ok=True)
         return os.path.join(data_dir, "knowledge_base.json")
     
+    def _get_file_signature(self) -> Optional[Tuple[int, int]]:
+        """数据文件的修改时间和大小，用于判断文件是否变化"""
+        try:
+            stat = os.stat(self._data_file)
+            return stat.st_mtime_ns, stat.st_size
+        except OSError:
+            return None
+    
+    def _reload_if_changed(self):
+        """数据文件被其他进程修改过时重新加载"""
+        signature = self._get_file_signature()
+        if signature is not None and signature != self._file_signature:
+            with self._lock:
+                self._load_from_file()
+    
     def _load_from_file(self):
         """从JSON文件加载知识库"""
-        if os.path.exists(self._data_file):
-            try:
-                mtime = os.path.getmtime(self._data_file)
-                if (
-                    self.__class__._cache_mtime == mtime
-                    and isinstance(self.__class__._cache_raw_items, list)
-                ):
-                    self.items = [KnowledgeItem.from_dict(item) for item in self.__class__._cache_raw_items]
-                    return
-                with open(self._data_file, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    raw_items = data.get("items", []) if isinstance(data, dict) else []
-                    raw_items = raw_items if isinstance(raw_items, list) else []
-                    self.items = [KnowledgeItem.from_dict(item) for item in raw_items]
-                    self.__class__._cache_mtime = mtime
-                    self.__class__._cache_raw_items = raw_items
-                    logger.info("已加载 %s 条知识", len(self.items))
-                    
-                # 构建倒排索引
-                self._build_inverted_index()
-            except Exception as e:
-                logger.exception("加载知识库失败")
-                self._load_default_knowledge()
-        else:
+        if not os.path.exists(self._data_file):
             self._load_default_knowledge()
-            self._save_to_file()
-    
-    def _save_to_file(self):
-        """保存知识库到JSON文件（带文件锁）"""
-        try:
-            from core.file_lock import FileLock
-            
-            data = {
-                "items": [item.to_dict() for item in self.items],
-                "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            }
-            
-            # 使用文件锁保护写入
-            lock = FileLock(self._data_file, timeout=5.0)
-            with lock:
-                with open(self._data_file, 'w', encoding='utf-8') as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
-            
             try:
-                self.__class__._cache_mtime = os.path.getmtime(self._data_file)
-                self.__class__._cache_raw_items = data.get("items", [])
-            except Exception:
-                self.__class__._cache_mtime = None
-                self.__class__._cache_raw_items = None
-            logger.info("知识库已保存，共 %s 条", len(self.items))
-        except TimeoutError:
-            logger.error("保存知识库失败：无法获取文件锁")
-        except Exception as e:
-            logger.exception("保存知识库失败")
+                with FileLock(self._data_file, timeout=5.0):
+                    self._write_file()
+            except OSError:
+                logger.exception("写入默认知识库失败")
+            return
+        
+        signature = self._get_file_signature()
+        try:
+            with open(self._data_file, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            items = [KnowledgeItem.from_dict(item) for item in data["items"]]
+        except OSError:
+            # 文件暂时读不到，不代表内容损坏：保留现有数据，等下次再读
+            logger.exception("读取知识库失败")
+            return
+        except Exception:
+            logger.exception("知识库文件已损坏")
+            if quarantine_file(self._data_file) is None:
+                return
+            if not self.items:
+                self._load_default_knowledge()
+            self._file_signature = None
+            return
+        
+        self.items = items
+        self._file_signature = signature
+        self._build_inverted_index()
+        logger.info("已加载 %s 条知识", len(self.items))
+    
+    def _write_file(self):
+        """把当前条目写入数据文件（调用方需持有文件锁）"""
+        atomic_write_json(self._data_file, {
+            "items": [item.to_dict() for item in self.items],
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        })
+        self._file_signature = self._get_file_signature()
+        logger.info("知识库已保存，共 %s 条", len(self.items))
+    
+    @contextmanager
+    def _transaction(self):
+        """修改知识库：加锁 → 读取最新数据 → 修改 → 写盘
+        
+        写盘失败时撤销内存中的修改并抛出异常，由界面提示用户。
+        """
+        with self._lock:
+            try:
+                with FileLock(self._data_file, timeout=5.0):
+                    self._reload_if_changed()
+                    if self._file_signature is None and os.path.exists(self._data_file):
+                        raise OSError("数据文件暂时无法读取")
+                    snapshot = [replace(item) for item in self.items]
+                    try:
+                        yield
+                        self._write_file()
+                    except Exception:
+                        self.items = snapshot
+                        raise
+                    finally:
+                        self._build_inverted_index()
+            except OSError as e:
+                logger.exception("保存知识库失败")
+                raise RuntimeError("知识库保存失败，请稍后重试") from e
     
     def _load_default_knowledge(self):
         """加载默认知识库"""
@@ -426,7 +473,7 @@ class KnowledgeStore:
             KnowledgeItem(
                 id="K007",
                 question="如何联系人工客服？",
-                answer='您可以通过以下方式联系人工客服：\n1. 点击页面右下角"转人工"按钮\n2. 拨打客服热线：400-XXX-XXXX\n3. 在APP内选择"在线客服"\n\n服务时间：9:00-21:00',
+                answer='您可以通过以下方式联系人工客服：\n1. 点击页面左侧"转人工客服"按钮\n2. 拨打客服热线：400-XXX-XXXX\n3. 在APP内选择"在线客服"\n\n服务时间：9:00-21:00',
                 keywords=["人工", "客服", "联系"],
                 category="服务咨询"
             ),
@@ -444,78 +491,47 @@ class KnowledgeStore:
     
     def _build_inverted_index(self):
         """构建倒排索引以加速关键词检索"""
-        self._inverted_index.clear()
+        # 建好后整体替换，避免检索线程读到只建了一半的索引
+        index: Dict[str, List[str]] = {}
         
         for item in self.items:
             # 索引关键词
             for keyword in (item.keywords or []):
                 keyword = (keyword or "").strip().lower()
                 if keyword:
-                    if keyword not in self._inverted_index:
-                        self._inverted_index[keyword] = []
-                    if item.id not in self._inverted_index[keyword]:
-                        self._inverted_index[keyword].append(item.id)
+                    if keyword not in index:
+                        index[keyword] = []
+                    if item.id not in index[keyword]:
+                        index[keyword].append(item.id)
             
             # 索引分类
             category = (item.category or "").strip().lower()
             if category:
-                if category not in self._inverted_index:
-                    self._inverted_index[category] = []
-                if item.id not in self._inverted_index[category]:
-                    self._inverted_index[category].append(item.id)
+                if category not in index:
+                    index[category] = []
+                if item.id not in index[category]:
+                    index[category].append(item.id)
             
             # 提取问题中的关键词（简单分词）
             tokens = self._extract_tokens(item.question)
             for token in tokens[:10]:  # 限制每个问题最多10个token
                 token = token.lower()
-                if token not in self._inverted_index:
-                    self._inverted_index[token] = []
-                if item.id not in self._inverted_index[token]:
-                    self._inverted_index[token].append(item.id)
+                if token not in index:
+                    index[token] = []
+                if item.id not in index[token]:
+                    index[token].append(item.id)
         
+        self._inverted_index = index
         self._index_built = True
-        logger.debug("倒排索引已构建，共 %s 个词条", len(self._inverted_index))
-    
-    def _update_inverted_index(self, item: KnowledgeItem, remove: bool = False):
-        """增量更新倒排索引"""
-        if not self._index_built:
-            self._build_inverted_index()
-            return
-        
-        # 收集该条目的所有索引词
-        index_terms = set()
-        for keyword in (item.keywords or []):
-            keyword = (keyword or "").strip().lower()
-            if keyword:
-                index_terms.add(keyword)
-        
-        category = (item.category or "").strip().lower()
-        if category:
-            index_terms.add(category)
-        
-        tokens = self._extract_tokens(item.question)
-        for token in tokens[:10]:
-            index_terms.add(token.lower())
-        
-        # 更新索引
-        for term in index_terms:
-            if remove:
-                # 删除
-                if term in self._inverted_index and item.id in self._inverted_index[term]:
-                    self._inverted_index[term].remove(item.id)
-                    if not self._inverted_index[term]:
-                        del self._inverted_index[term]
-            else:
-                # 添加
-                if term not in self._inverted_index:
-                    self._inverted_index[term] = []
-                if item.id not in self._inverted_index[term]:
-                    self._inverted_index[term].append(item.id)
+        logger.debug("倒排索引已构建，共 %s 个词条", len(index))
     
     def _chunk_text(self, text: str) -> List[str]:
         """将文本切片"""
-        chunk_size = self.config.get("chunk_size", 500)
-        chunk_overlap = self.config.get("chunk_overlap", 50)
+        chunk_size = max(1, int(self.config.get("chunk_size", 500) or 500))
+        chunk_overlap = max(0, int(self.config.get("chunk_overlap", 50) or 0))
+        # 重叠必须小于分块大小，否则起点无法前进，会陷入死循环
+        if chunk_overlap >= chunk_size:
+            chunk_overlap = chunk_size // 2
         
         if len(text) <= chunk_size:
             return [text]
@@ -1163,36 +1179,43 @@ class KnowledgeStore:
         if perf:
             perf.record("knowledge_add", 0.0, True)
         
-        # 生成新ID
-        max_id = 0
-        for item in self.items:
-            try:
-                num = int(item.id[1:])
-                max_id = max(max_id, num)
-            except:
-                pass
-        item_id = f"K{max_id + 1:03d}"
-        
-        item = KnowledgeItem(
-            id=item_id,
-            question=question,
-            answer=answer,
-            keywords=keywords,
-            category=category
-        )
-        self.items.append(item)
-        self._save_to_file()
-        
-        # 更新倒排索引
-        self._update_inverted_index(item, remove=False)
+        with self._transaction():
+            # 生成新ID
+            max_id = 0
+            for item in self.items:
+                try:
+                    num = int(item.id[1:])
+                    max_id = max(max_id, num)
+                except ValueError:
+                    pass
+            item = KnowledgeItem(
+                id=f"K{max_id + 1:03d}",
+                question=question,
+                answer=answer,
+                keywords=keywords,
+                category=category
+            )
+            self.items.append(item)
         
         # 同步更新向量索引
-        self._add_to_vector_index(item)
+        self._add_to_vector_index([item])
         
         return item
     
-    def _add_to_vector_index(self, item: KnowledgeItem):
-        """将知识条目添加到向量索引"""
+    def _chunk_items(self, items: List[KnowledgeItem]) -> Tuple[List[str], List[str]]:
+        """把知识条目切块，返回 (向量ID列表, 文本列表)"""
+        max_chunks = max(1, int(self.config.get("chunk_max_per_item", 6) or 6))
+        chunk_ids: List[str] = []
+        chunk_texts: List[str] = []
+        for item in items:
+            chunks = [c for c in self._chunk_text(self._item_base_text(item))[:max_chunks] if c]
+            for i, chunk in enumerate(chunks):
+                chunk_ids.append(self._make_chunk_id(item.id, i))
+                chunk_texts.append(chunk)
+        return chunk_ids, chunk_texts
+    
+    def _add_to_vector_index(self, items: List[KnowledgeItem]):
+        """将知识条目添加到向量索引（已存在的会被替换）"""
         self._last_vector_index_error = None
         embedding_client = self._get_embedding_client()
         vector_store = self._get_vector_store()
@@ -1203,81 +1226,86 @@ class KnowledgeStore:
         if not embedding_client.is_available():
             return
         
-        try:
+        chunk_ids, chunk_texts = self._chunk_items(items)
+        if not chunk_texts:
+            return
+
+        vecs = embedding_client.embed_texts(chunk_texts)
+        if not vecs or len(vecs) != len(chunk_texts):
+            logger.warning("向量化失败，向量索引未更新: %s", [item.id for item in items])
+            return
+
+        for item in items:
             vector_store.remove_vector(item.id)
             vector_store.remove_vectors_by_prefix(f"{item.id}#")
-        except Exception:
-            pass
 
-        text = self._item_base_text(item)
-        chunks = self._chunk_text(text)
-        max_chunks = int(self.config.get("chunk_max_per_item", 6) or 6)
-        chunks = [c for c in (chunks[:max(1, max_chunks)] if chunks else [text]) if c]
-        if not chunks:
-            return
-
-        vecs = embedding_client.embed_texts(chunks)
-        if not vecs or len(vecs) != len(chunks):
-            return
-
-        for i, vec in enumerate(vecs):
+        for cid, vec in zip(chunk_ids, vecs):
             if not vec:
                 continue
-            cid = self._make_chunk_id(item.id, i)
-            ok = vector_store.add_vector(cid, vec)
-            if not ok:
+            if not vector_store.add_vector(cid, vec):
                 last_error = getattr(vector_store, "last_error", None)
                 if isinstance(last_error, dict):
                     self._last_vector_index_error = last_error
-                logger.warning("向量索引未更新: %s", item.id)
+                logger.warning("向量索引未更新: %s", cid)
                 return
 
         vector_store.save()
-        logger.info("已添加向量索引: %s", item.id)
+        logger.info("已更新 %s 条知识的向量索引", len(items))
+    
+    def _remove_from_vector_index(self, item_ids: List[str]):
+        """从向量索引中删除知识条目"""
+        vector_store = self._get_vector_store()
+        if not vector_store or not item_ids:
+            return
+        for item_id in item_ids:
+            vector_store.remove_vector(item_id)
+            vector_store.remove_vectors_by_prefix(f"{item_id}#")
+        vector_store.save()
     
     def delete_item(self, item_id: str) -> bool:
         """删除知识条目"""
-        for i, item in enumerate(self.items):
-            if item.id == item_id:
-                # 先更新倒排索引
-                self._update_inverted_index(item, remove=True)
-                
-                del self.items[i]
-                self._save_to_file()
-                
-                # 同步删除向量索引
-                vector_store = self._get_vector_store()
-                if vector_store:
-                    vector_store.remove_vector(item_id)
-                    vector_store.remove_vectors_by_prefix(f"{item_id}#")
-                    vector_store.save()
-                
-                return True
-        return False
+        return self.sync_items([], [item_id]) > 0
     
     def update_item(self, item_id: str, **kwargs) -> bool:
-        """更新知识条目"""
-        for item in self.items:
-            if item.id == item_id:
-                # 先从倒排索引中移除旧数据
-                self._update_inverted_index(item, remove=True)
-                
+        """更新知识条目，条目已不存在时返回 False"""
+        with self._transaction():
+            item = self.get_item_by_id(item_id)
+            if item:
                 for key, value in kwargs.items():
                     if hasattr(item, key):
                         setattr(item, key, value)
-                self._save_to_file()
-                
-                # 添加新数据到倒排索引
-                self._update_inverted_index(item, remove=False)
-                
-                # 重新索引向量
-                self._add_to_vector_index(item)
-                
-                return True
-        return False
+        
+        if not item:
+            return False
+        
+        # 重新索引向量
+        self._add_to_vector_index([item])
+        return True
+    
+    def sync_items(self, items: List[KnowledgeItem], remove_ids: List[str] = ()) -> int:
+        """批量写入（ID 相同则替换）并删除指定条目，只写盘一次
+        
+        Returns:
+            实际删除的条目数量
+        """
+        new_items = {item.id: item for item in items}
+        remove_set = set(remove_ids) - set(new_items)
+        
+        with self._transaction():
+            removed = [item.id for item in self.items if item.id in remove_set]
+            kept = [new_items.pop(item.id, item) for item in self.items if item.id not in remove_set]
+            self.items = kept + list(new_items.values())
+        
+        self._remove_from_vector_index(removed)
+        if items:
+            self._add_to_vector_index(list(items))
+        return len(removed)
     
     def rebuild_vector_index(self, progress_callback: Callable[[str, int, int], None] = None) -> Tuple[bool, str]:
-        """重建向量索引"""
+        """重建向量索引
+        
+        先算完全部向量再替换旧索引，中途断网或接口报错时原索引仍可使用。
+        """
         self._last_vector_index_error = None
         embedding_client = self._get_embedding_client()
         vector_store = self._get_vector_store()
@@ -1291,44 +1319,33 @@ class KnowledgeStore:
         if not embedding_client.is_available():
             return False, "请先配置API密钥"
         
-        # 清空索引
-        if progress_callback:
-            progress_callback("清空索引", 0, 1)
-        vector_store.clear()
-        
-        max_chunks = int(self.config.get("chunk_max_per_item", 6) or 6)
-
-        chunk_texts: List[str] = []
-        chunk_ids: List[str] = []
-        for item in self.items:
-            text = self._item_base_text(item)
-            chunks = self._chunk_text(text)
-            chunks = [c for c in (chunks[:max(1, max_chunks)] if chunks else [text]) if c]
-            for i, c in enumerate(chunks):
-                chunk_texts.append(c)
-                chunk_ids.append(self._make_chunk_id(item.id, i))
+        items = self.get_all_items()
+        chunk_ids, chunk_texts = self._chunk_items(items)
+        total = len(chunk_texts)
 
         if progress_callback:
-            progress_callback("向量化", 0, max(len(chunk_texts), 1))
+            progress_callback("向量化", 0, max(total, 1))
         vectors = embedding_client.embed_texts(chunk_texts)
-        if not vectors or len(vectors) != len(chunk_texts):
-            return False, "向量化失败"
+        if vectors is None or len(vectors) != total:
+            return False, "向量化失败，已保留原有索引。请检查网络和 API 密钥后重试"
 
-        wrote = 0
+        entries = [(cid, vec) for cid, vec in zip(chunk_ids, vectors) if vec]
+        failed = total - len(entries)
+        if failed and vector_store.count > 0:
+            return False, f"{total} 个文本块中有 {failed} 个向量化失败，已保留原有索引，请稍后重试"
+
         if progress_callback:
-            progress_callback("写入索引", 0, max(len(chunk_texts), 1))
-        for i, (cid, vec) in enumerate(zip(chunk_ids, vectors)):
-            if vec:
-                ok = vector_store.add_vector(cid, vec)
-                if not ok:
-                    self._last_vector_index_error = getattr(vector_store, "last_error", None)
-                    return False, "写入索引失败，请检查Embedding模型并重建索引"
-                wrote += 1
-            if progress_callback:
-                progress_callback("写入索引", i + 1, max(len(chunk_texts), 1))
+            progress_callback("写入索引", 0, max(total, 1))
+        if not vector_store.replace_all(entries):
+            self._last_vector_index_error = getattr(vector_store, "last_error", None)
+            return False, "写入索引失败，已保留原有索引，请检查Embedding模型"
+        if progress_callback:
+            progress_callback("写入索引", max(total, 1), max(total, 1))
 
-        vector_store.save()
-        return True, f"成功索引 {len(self.items)} 条知识（{wrote} 个chunk向量）"
+        message = f"成功索引 {len(items)} 条知识（{len(entries)} 个chunk向量）"
+        if failed:
+            message = f"已写入 {len(entries)} 个chunk向量，另有 {failed} 个失败，请稍后重新重建"
+        return True, message
     
     def get_all_items(self) -> List[KnowledgeItem]:
         """获取所有条目"""
@@ -1340,9 +1357,8 @@ class KnowledgeStore:
     
     def reload(self):
         """重新加载知识库"""
-        self._load_from_file()
-        # 重建倒排索引
-        self._build_inverted_index()
+        with self._lock:
+            self._load_from_file()
 
 
 class ProductStore:
@@ -1384,20 +1400,20 @@ class ProductStore:
             try:
                 with open(self._data_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
-                    self.products = [ProductItem.from_dict(item) for item in data.get("products", [])]
-                    logger.info("已加载 %s 个商品", len(self.products))
-            except Exception as e:
-                logger.exception("加载商品数据失败")
+                self.products = [ProductItem.from_dict(item) for item in data["products"]]
+                logger.info("已加载 %s 个商品", len(self.products))
+            except OSError:
+                logger.exception("读取商品数据失败")
+            except Exception:
+                logger.exception("商品数据文件已损坏")
+                quarantine_file(self._data_file)
                 self.products = []
         else:
             self.products = []
-            self._save_to_file()
     
     def _save_to_file(self):
         """保存商品到JSON文件（带文件锁）"""
         try:
-            from core.file_lock import FileLock
-            
             data = {
                 "products": [product.to_dict() for product in self.products],
                 "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1406,14 +1422,15 @@ class ProductStore:
             # 使用文件锁保护写入
             lock = FileLock(self._data_file, timeout=5.0)
             with lock:
-                with open(self._data_file, 'w', encoding='utf-8') as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
+                atomic_write_json(self._data_file, data)
             
             logger.info("商品数据已保存，共 %s 个", len(self.products))
-        except TimeoutError:
-            logger.error("保存商品数据失败：无法获取文件锁")
-        except Exception as e:
+        except OSError as e:
             logger.exception("保存商品数据失败")
+            # 撤销未能写盘的修改，并让界面提示用户
+            if os.path.exists(self._data_file):
+                self._load_from_file()
+            raise RuntimeError("商品数据保存失败，请稍后重试") from e
     
     def _get_product_knowledge_ids(self, product_id: str) -> List[str]:
         """获取商品对应的知识条目ID列表"""
@@ -1453,35 +1470,22 @@ class ProductStore:
     
     def _sync_product_to_knowledge(self, product: ProductItem):
         """将商品信息同步到知识库"""
-        knowledge_store = self._get_knowledge_store()
-        knowledge_items = product.generate_knowledge_items()
+        # 使用特殊ID格式：商品ID_K序号
+        knowledge_items = [
+            KnowledgeItem(
+                id=f"{product.id}_K{i}",
+                question=data["question"],
+                answer=data["answer"],
+                keywords=data["keywords"],
+                category=data["category"]
+            )
+            for i, data in enumerate(product.generate_knowledge_items(), 1)
+        ]
         
-        for i, item_data in enumerate(knowledge_items, 1):
-            # 使用特殊ID格式：商品ID_K序号
-            item_id = f"{product.id}_K{i}"
-            
-            # 检查是否已存在，如果存在则更新
-            existing = knowledge_store.get_item_by_id(item_id)
-            if existing:
-                knowledge_store.update_item(
-                    item_id,
-                    question=item_data["question"],
-                    answer=item_data["answer"],
-                    keywords=item_data["keywords"],
-                    category=item_data["category"]
-                )
-            else:
-                # 手动创建知识条目
-                new_item = KnowledgeItem(
-                    id=item_id,
-                    question=item_data["question"],
-                    answer=item_data["answer"],
-                    keywords=item_data["keywords"],
-                    category=item_data["category"]
-                )
-                knowledge_store.items.append(new_item)
-                knowledge_store._save_to_file()
-                knowledge_store._add_to_vector_index(new_item)
+        # 条目变少时（例如删掉了规格），一并清理多余的旧条目
+        self._get_knowledge_store().sync_items(
+            knowledge_items, self._get_product_knowledge_ids(product.id)
+        )
 
         logger.info("已同步商品 %s 的 %s 条知识", product.id, len(knowledge_items))
     
@@ -1500,11 +1504,7 @@ class ProductStore:
     
     def _remove_product_knowledge(self, product_id: str):
         """删除商品对应的知识条目"""
-        knowledge_store = self._get_knowledge_store()
-        knowledge_ids = self._get_product_knowledge_ids(product_id)
-        
-        for kid in knowledge_ids:
-            knowledge_store.delete_item(kid)
+        self._get_knowledge_store().sync_items([], self._get_product_knowledge_ids(product_id))
 
         logger.info("已删除商品 %s 的知识条目", product_id)
     
@@ -1518,7 +1518,6 @@ class ProductStore:
                 self._save_to_file()
                 
                 # 重新同步知识条目
-                self._remove_product_knowledge(product_id)
                 self._sync_product_to_knowledge(product)
                 
                 return True

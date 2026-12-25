@@ -16,6 +16,7 @@ from qfluentwidgets import (
 )
 
 from core.conversation import ConversationManager, Conversation
+from ui.markdown_renderer import set_markdown
 
 
 class PendingQueueItem(CardWidget):
@@ -81,7 +82,7 @@ class PendingQueuePanel(QFrame):
         
         self.setFixedWidth(280)
         self.setStyleSheet("""
-            QFrame {
+            PendingQueuePanel {
                 background-color: transparent;
                 border-right: 1px solid rgba(0,0,0,0.1);
             }
@@ -174,6 +175,7 @@ class HumanChatPanel(QFrame):
         super().__init__(parent)
         self.conv_manager = ConversationManager()
         self.current_conv = None
+        self._rendered_status = None
         self._rendered_message_count = 0
         
         layout = QVBoxLayout(self)
@@ -258,6 +260,7 @@ class HumanChatPanel(QFrame):
             return
         
         self.current_conv = conv
+        self._rendered_status = conv.status
         self.conv_title.setText(f"📞 {conv.title}")
         
         # 根据状态显示不同按钮
@@ -335,6 +338,7 @@ class HumanChatPanel(QFrame):
                 }
             """)
             label = BodyLabel(content)
+            label.setTextFormat(Qt.PlainText)
             label.setWordWrap(True)
         else:
             # 客服/AI消息 - 白色背景
@@ -347,8 +351,8 @@ class HumanChatPanel(QFrame):
             header = BodyLabel("👨‍💼 人工客服" if "[人工客服]" in content else "🤖 AI助手")
             header.setStyleSheet("font-weight: bold; color: #1890ff;")
             layout.addWidget(header)
-            label = BodyLabel(content)
-            label.setWordWrap(True)
+            label = BodyLabel()
+            set_markdown(label, content)
         
         layout.addWidget(label)
         return bubble
@@ -410,6 +414,10 @@ class HumanChatPanel(QFrame):
             self.conv_manager._load_conversations()
             new_conv = self.conv_manager.get_conversation(self.current_conv.id)
             if not new_conv:
+                return
+            if new_conv.status != self._rendered_status:
+                # 状态在别处变了（例如工作台标记解决），按钮和输入框要跟着更新
+                self.load_conversation(new_conv.id)
                 return
             self.current_conv = new_conv
             if len(self.current_conv.messages) != self._rendered_message_count:

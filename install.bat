@@ -2,19 +2,25 @@
 chcp 65001 >nul
 echo ================================================================================
 echo 智能电商客服RAG系统 - 自动安装脚本 (Windows)
-echo 版本: v2.1.0
+echo 版本: v2.3.0
 echo ================================================================================
 echo.
 
 echo [1/4] 检查 Python 版本...
 python --version >nul 2>&1
 if errorlevel 1 (
-    echo ❌ 未检测到 Python，请先安装 Python 3.8+
+    echo ❌ 未检测到 Python，请先安装 Python 3.10+
     echo 下载地址: https://www.python.org/downloads/
     pause
     exit /b 1
 )
 python --version
+python -c "import sys; sys.exit(sys.version_info < (3, 10))"
+if errorlevel 1 (
+    echo ❌ Python 版本过低，请安装 Python 3.10+
+    pause
+    exit /b 1
+)
 echo ✅ Python 已安装
 echo.
 

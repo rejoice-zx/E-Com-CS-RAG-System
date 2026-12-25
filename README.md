@@ -13,28 +13,29 @@
 ## 功能概览
 
 - 客户问答独立窗口（面向终端用户）
-  - 问答对话 / 历史记录
+  - 问答对话 / 历史记录，回复支持 Markdown（列表、表格、代码等）
   - 基于知识库与商品信息的 RAG 检索
   - 侧边栏入口，可一键打开管理后台（需登录）
 - 管理后台（面向运营 / 管理员）
-  - AI 工作台：集中查看/调试对话情况
+  - AI 工作台：集中查看对话、按状态筛选、标记解决、评价回答，并追溯每次检索的过程
   - 知识库管理：增删改查知识条目，重建向量索引
   - 商品管理：维护商品信息，并自动同步为知识条目
   - 人工客服界面：人工接管部分会话
   - 日志管理：查看应用运行日志
   - 性能监控：查看 Embedding / RAG 等关键流程耗时统计
-  - 统计报表：用户 / 会话 / 命中率等统计指标
+  - 数据统计：会话、消息、知识、商品、用户数量，分类分布，热门问题和最近 7 天趋势，可导出 Markdown 报告
   - 用户管理：账号管理、角色权限控制
 - 本地 JSON 数据存储
   - `data/knowledge_base.json`：结构化知识条目
   - `data/products.json`：商品信息
   - `data/users.json`：用户账号与密码哈希
-  - `data/session_status.json`：会话状态降级存储
+  - `data/conversations/`：对话记录（每个对话一个文件，含会话状态和评价）
+  - `data/statistics.json`：热门问题计数
   - `data/pending_registrations.json`：注册申请
 - 向量索引检索
   - 默认使用 `faiss-cpu` 构建向量索引
-  - 未安装 FAISS 时自动降级为 numpy 检索（线性扫描）
-  - 支持多种索引类型：Flat / IVF / HNSW（按数据量和配置自动选择）
+  - 使用 Flat 索引做精确检索
+  - 向量检索不可用时（未安装 FAISS、未配置 API Key、接口报错等），自动改用关键词检索
 - API Key 存储与加密
   - 优先使用 `cryptography`（Fernet + PBKDF2）在本机加密保存
   - Windows 平台上可降级到 DPAPI
@@ -46,7 +47,7 @@
 
 ### 1. 环境准备
 
-- Python：建议 3.10+（最低按脚本提示为 3.8+）
+- Python：3.10 或更高版本
 - 操作系统：Windows / Linux / macOS
 
 建议先创建虚拟环境（可选）：
@@ -110,7 +111,7 @@ python run_admin.py
 - 用户名：`admin`
 - 密码：`admin123`
 
-登录后请尽快修改密码。
+首次登录时必须先修改密码，才能进入后台。
 
 ---
 
@@ -126,23 +127,25 @@ python run_admin.py
 │   ├── llm_providers.py  # LLM 提供商抽象层
 │   ├── logger.py         # 日志配置与轮转
 │   ├── shared_data.py    # 知识库、商品等共享数据管理
-│   ├── vector_store.py   # 向量索引管理（FAISS / numpy）
+│   ├── vector_store.py   # 向量索引管理（FAISS）
 │   ├── embedding.py      # 调用外部 Embedding API
 │   ├── conversation.py   # 会话与消息管理
-│   ├── backup.py         # 数据备份与恢复
+│   ├── backup.py         # 数据备份与恢复（暂未接入界面）
 │   ├── permissions.py    # 权限与角色控制
 │   ├── statistics.py     # 统计与报表
 │   ├── search.py         # 关键词搜索 + RAG 检索入口
 │   ├── config_watcher.py # 配置文件热更新
-│   ├── file_lock.py      # 文件锁（防止并发写冲突）
+│   ├── file_lock.py      # 文件锁、原子写入、损坏文件隔离
 │   └── ...               # 其它工具模块
 │
 ├── ui/                   # 前端界面层（PySide6 + Fluent Widgets）
 │   ├── chat_window.py        # 客户问答主窗口
 │   ├── chat_interface.py     # 聊天区域与侧边栏
+│   ├── markdown_renderer.py  # Markdown 渲染（各对话页面共用）
 │   ├── main_window.py        # 管理后台主窗口
 │   ├── login_dialog.py       # 登录对话框
 │   ├── workbench_interface.py# AI 工作台
+│   ├── human_service_interface.py # 人工客服界面
 │   ├── knowledge_interface.py# 知识库管理界面
 │   ├── product_interface.py  # 商品管理界面
 │   ├── user_interface.py     # 用户管理界面
@@ -173,7 +176,8 @@ python run_admin.py
 - 首次运行自动创建 `data/settings.json`
 - 对 `api_key` 字段做透明加解密
 - 支持从环境变量覆盖配置（环境变量优先级最高）
-- 支持配置文件热更新（不重启应用即可生效）
+- 支持配置文件热更新，检索参数等修改后无需重启
+  - 例外：客户窗口（`main.py`）和后台（`run_admin.py`）分别启动时，首次配置或更换 API Key、服务商后，需要重启客户窗口
 
 ### 1. `settings.json` 配置项
 
@@ -210,9 +214,11 @@ python run_admin.py
 - `api_key_encrypted`：加密后的 API 密钥（不要直接手改）
 - `model_name`：使用的模型名称（支持自定义）
 - `api_timeout`：API 请求超时时间（秒）
-- `embedding_model`：Embedding 模型名称（例如 `bge-large-zh`）
+- `embedding_model`：Embedding 模型，实际调用的模型如下，切换后需要重建向量索引
+  - `bge-large-zh`、`text-embedding-ada-002` → `BAAI/bge-large-zh-v1.5`
+  - `m3e-base` → `BAAI/bge-m3`
 - `chunk_size`：知识文本分块大小（字符数）
-- `chunk_overlap`：相邻分块重叠长度
+- `chunk_overlap`：相邻分块重叠长度，须小于 `chunk_size`（界面限制为不超过它的一半）
 - `retrieval_top_k`：每次检索返回的向量最近邻数量
 - `similarity_threshold`：相似度阈值（过滤低相关结果）
 - `history_max_messages`：带入模型的历史消息数量上限
@@ -260,23 +266,21 @@ python main.py
 1. 用户在前端输入问题（`ui/chat_interface.py`）
 2. 由 `core/shared_data.KnowledgeStore` / `ProductStore` 负责加载知识和商品数据
 3. 文本通过 `core/embedding.EmbeddingClient` 调用外部 Embedding API 生成向量
-4. `core/vector_store.VectorStore` 使用 FAISS / numpy 搜索最相似的若干向量
+4. `core/vector_store.VectorStore` 使用 FAISS 搜索最相似的若干向量；向量检索没有结果时改用关键词检索
 5. 将检索到的知识片段与用户当前问题、历史对话拼接成上下文
 6. 调用上游大模型（按你在配置中选择的 API），生成最终回复
 7. 结果在 UI 中展示，并同步更新会话历史 / 统计信息
 
-向量索引支持三种模式（内部自动选择）：
-
-- Flat：小数据量，精确搜索
-- IVF：中等数据量，需要一次训练
-- HNSW：大规模数据，图索引，高召回率
+向量索引使用 Flat（内积精确搜索），适合本项目的数据规模。`core/vector_store.py` 中保留了 IVF / HNSW 的实验代码，目前的流程不会用到。
 
 向量索引文件：
 
 - `data/vectors.index`：FAISS 索引
 - `data/vectors_map.json`：向量 ID 与知识条目 ID 的映射
 
-如果删除这两个文件，系统在需要时会重新构建索引（耗时与知识库大小相关）。
+索引不会自动重建。删除这两个文件、更换 Embedding 模型或修改分块参数后，请到「知识库管理」页点击「重建向量索引」。
+
+重建时会先算好全部向量，再替换旧索引；如果中途断网或接口报错，原有索引会保留。
 
 ---
 
@@ -294,12 +298,22 @@ python main.py
 - `users.json`
   - 存储用户账号信息，密码使用 PBKDF2 哈希
   - 文件缺失时，会自动创建默认管理员账号 `admin/admin123`
+- `conversations/`
+  - 每个对话一个 JSON 文件，包含消息、检索追溯、会话状态和评价
+- `statistics.json`
+  - 热门问题计数
 - `session_status.json`
-  - 会话状态降级存储（异常情况下可恢复会话）
+  - 旧版本留下的会话状态，仅用于兼容读取，不再写入
 - `pending_registrations.json`
   - 存储待审核的注册信息
 - `vectors.index` / `vectors_map.json`
   - 向量索引与映射
+
+数据保护：
+
+- 写入时先写临时文件再替换，写到一半退出也不会损坏原文件
+- 知识库、商品、对话和配置文件如果无法解析，会改名为 `*.corrupt-时间` 保留原内容，可手动修复后改回原名
+- 客户窗口和后台分别启动时，知识库的修改会互相同步，不会互相覆盖
 
 > 建议只在开发 / Demo 环境下提交部分脱敏数据样例；生产环境请确保这些文件不进入 Git 仓库。
 
@@ -314,7 +328,7 @@ python main.py
   - `cs`：客服，仅能访问与客服工作相关的页面
 - 不同角色看到的菜单项不同，例如：
   - `admin` 能看到知识库管理、商品管理、日志、性能、统计等
-  - `cs` 只看到工作台、人工客服等
+  - `cs` 只看到人工客服和商品管理
 
 用户数据保存在 `data/users.json` 中，密码采用 PBKDF2-SHA256 进行哈希存储（实现见 `ui/login_dialog.py` 内的 `AuthManager`）。
 
@@ -404,13 +418,12 @@ git grep -n \"API_KEY\\|OPENAI\\|SILICONFLOW\\|sk-\\|Bearer \" -- . \
 
 ### Q1：没有安装 `faiss-cpu` 能运行吗？
 
-可以。系统会自动降级到 numpy 检索，但检索速度和性能会受影响，建议生产环境安装 `faiss-cpu`。
+可以运行，但向量检索不可用，系统会改用关键词检索，语义匹配效果会变差。建议安装 `faiss-cpu`。
 
 ### Q2：删除 `vectors.index` / `vectors_map.json` 会怎样？
 
-- 下次需要检索时会自动重建向量索引
-- 重建耗时与知识库规模相关
-- 对已有数据不会造成破坏（只是重新索引）
+- 知识数据不受影响，但在重建索引之前会改用关键词检索
+- 需要到「知识库管理」页手动点击「重建向量索引」，耗时与知识库规模相关
 
 ### Q3：忘记管理员密码怎么办？
 
@@ -427,6 +440,8 @@ git grep -n \"API_KEY\\|OPENAI\\|SILICONFLOW\\|sk-\\|Bearer \" -- . \
 4. 可选：自定义 API 地址和模型名称
 5. 点击「测试连接」验证配置
 6. 保存设置
+
+> 知识库的向量检索默认使用硅基流动的 Embedding 接口，与对话共用同一个 API Key。选择其他服务商且没有自定义 API 地址时，向量检索不可用，会改用关键词检索。
 
 目前支持的 LLM 提供商：
 
@@ -454,7 +469,7 @@ git grep -n \"API_KEY\\|OPENAI\\|SILICONFLOW\\|sk-\\|Bearer \" -- . \
 
 ## 实机演示（界面截图）
 
-> 以下截图位于仓库的 `image/` 目录中，GitHub 上可直接预览。
+> 以下截图位于仓库的 `image/` 目录中，GitHub 上可直接预览。截图来自较早版本，部分界面细节与当前版本略有不同。
 
 ### 登录界面
 
@@ -484,13 +499,23 @@ git grep -n \"API_KEY\\|OPENAI\\|SILICONFLOW\\|sk-\\|Bearer \" -- . \
 
 ![AI 工作台](image/ai工作台.jpg)
 
-用于客服 / 管理员集中查看与调试 AI 对话的工作台视图。
+供管理员集中查看 AI 对话。左侧可按状态筛选：
+
+| 状态 | 含义 |
+|------|------|
+| 进行中 | AI 正常对话 |
+| 低置信度 | 平均置信度低于 40% |
+| 待处理 | 已转人工，等待客服接入 |
+| 转人工 | 人工客服正在处理 |
+| 已解决 | 已标记解决或人工服务已结束；客户再次提问后回到「进行中」 |
+
+右侧可追溯每个问题的检索过程，并直接修改命中的知识。
 
 ### 知识库管理
 
 ![知识库管理](image/知识库管理.jpg)
 
-支持知识条目增删改查、搜索、批量操作以及重建向量索引。
+支持知识条目增删改查、分类筛选、搜索、RAG 参数调整以及重建向量索引。
 
 ### 商品管理
 
@@ -520,7 +545,7 @@ git grep -n \"API_KEY\\|OPENAI\\|SILICONFLOW\\|sk-\\|Bearer \" -- . \
 
 ![数据统计](image/数据统计.jpg)
 
-对会话数量、命中率、用户活跃度等进行图表展示的统计页。
+展示会话、消息、知识、商品和用户数量，分类分布，热门问题以及最近 7 天趋势。
 
 ### 日志管理
 
